@@ -14,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,6 +44,10 @@ fun ServerSetting(id: Long, onBack: () -> Unit, onSaved: () -> Unit) {
 
     Scaffold(topBar = {
         TopAppBar(
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ),
             title = {
                 Column {
                     Text(
@@ -76,7 +81,7 @@ fun ServerSetting(id: Long, onBack: () -> Unit, onSaved: () -> Unit) {
             !loaded -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
-            server != null -> Column(Modifier.padding(padding).padding(horizontal = 16.dp)) {
+            server != null -> Column(Modifier.padding(padding).padding(16.dp)) {
                 LibrarySelectionScreen(server = server!!, onSaved = onSaved)
             }
         }
