@@ -1,133 +1,53 @@
 package arne.jellyfindocumentsprovider.vfs
 
-import org.jellyfin.sdk.model.serializer.toUUID
+import org.jellyfin.sdk.model.api.BaseItemDto
 
-enum class VPathType {
-    USER, LIBRARY, ALBUM, FILE
-}
+private val multipleSlashes = Regex("/+")
 
-sealed class VPath {
-    val type: VPathType
-        get() = when (this) {
-            is User -> VPathType.USER
-            is Library -> VPathType.LIBRARY
-            is Album -> VPathType.ALBUM
-            is File -> VPathType.FILE
+internal fun BaseItemDto.sourcePath(): String? =
+    sequenceOf(path, mediaSources?.firstOrNull()?.path)
+        .filterNotNull().mapNotNull { source ->
+            if (source.isBlank() || "://" in source) return@mapNotNull null
+            val normalized = ("/" + source.replace('\\', '/')).replace(multipleSlashes, "/")
+            normalized.takeIf { it != "/" && it.isDocumentPath() }
+        }.firstOrNull()
+
+private fun String.isDocumentPath() = this == "/" || startsWith('/') &&
+    substring(1).split('/').none { it.isEmpty() || it == "." || it == ".." || '\u0000' in it }
+
+// A provider shares one document ID namespace across all server roots.
+internal class DocumentTree(private val servers: List<JellyfinServer>) {
+    fun root(server: JellyfinServer) = VPath(server, if (servers.size == 1) "" else "//${server.id}", "/")
+
+    fun resolve(documentId: String?): VPath? {
+        if (documentId == null) return null
+        val server = servers.singleOrNull() ?: run {
+            if (!documentId.startsWith("//")) return null
+            val id = documentId.substring(2).substringBefore('/').toLongOrNull() ?: return null
+            servers.firstOrNull { it.id == id } ?: return null
         }
-
-    /**
-     * id of current level (user, library, album, file)
-     */
-    val id
-        get() = when (this) {
-            is User -> userId
-            is Library -> libraryId
-            is Album -> albumId
-            is File -> fileId
-        }
-
-    /**
-     * same as userId
-     */
-    val rootId
-        get() = when (this) {
-            is User -> id
-            is Library -> userId
-            is Album -> userId
-            is File -> userId
-        }
-
-    val uuid get() = id.toUUID()
-    fun parent(): VPath? = when (this) {
-        is User -> parent
-        is Library -> parent
-        is Album -> parent
-        is File -> parent
-    }
-
-    data class User(val userId: String) : VPath() {
-        val parent get() = null
-
-        override fun toString() = userId
-        fun library(id: String) = Library(userId, id)
-    }
-
-    data class Library(val userId: String, val libraryId: String) : VPath() {
-        val parent get() = User(userId)
-        override fun toString() = "$userId/$libraryId"
-        fun album(id: String) = Album(userId, libraryId, id)
-        fun file(id: String) = File(userId, libraryId, null, id)
-    }
-
-    data class Album(val userId: String, val libraryId: String, val albumId: String) : VPath() {
-        val parent get() = Library(userId, libraryId)
-        override fun toString() = "$userId/$libraryId/a_$albumId"
-        fun file(id: String) = File(userId, libraryId, albumId, id)
-    }
-
-    data class File(
-        val userId: String,
-        val libraryId: String,
-        val albumId: String?,
-        val fileId: String
-    ) : VPath() {
-        val parent
-            get() = if (albumId != null) Album(userId, libraryId, albumId) else Library(
-                userId,
-                libraryId
-            )
-
-        override fun toString(): String {
-            val base = "$userId/$libraryId"
-            return if (albumId != null) {
-                "$base/a_$albumId/f_$fileId"
-            } else {
-                "$base/f_$fileId"
-            }
-        }
-    }
-
-    companion object {
-        fun parse(path: String): VPath? {
-            val segments = path.split('/')
-            require(segments.isNotEmpty()) { "Empty path" }
-
-            if (segments.contains(".nomedia")) return null
-
-            return when (segments.size) {
-                1 -> User(segments[0])
-                2 -> Library(segments[0], segments[1])
-                3 -> when {
-                    segments[2].startsWith("f_") -> File(
-                        userId = segments[0],
-                        libraryId = segments[1],
-                        albumId = null,
-                        fileId = segments[2].removePrefix("f_")
-                    )
-
-                    segments[2].startsWith("a_") -> Album(
-                        userId = segments[0],
-                        libraryId = segments[1],
-                        albumId = segments[2].removePrefix("a_")
-                    )
-
-                    else -> null
-                }
-
-                4 -> {
-                    if (!(segments[2].startsWith("a_") && segments[3].startsWith("f_"))) return null
-                    File(
-                        userId = segments[0],
-                        libraryId = segments[1],
-                        albumId = segments[2].removePrefix("a_"),
-                        fileId = segments[3].removePrefix("f_")
-                    )
-                }
-
-                else -> null
-            }
-        }
+        val root = root(server)
+        if (!documentId.startsWith(root.prefix)) return null
+        val path = documentId.removePrefix(root.prefix)
+        return if (path.isDocumentPath()) root.copy(path = path) else null
     }
 }
 
-fun String?.toVPath() = this?.let { VPath.parse(this) }
+internal data class VPath(val server: JellyfinServer, val prefix: String, val path: String) {
+    val documentId get() = documentIdFor(path)
+
+    fun documentIdFor(path: String) = if (prefix.isEmpty()) path else prefix + path
+
+    fun contains(child: VPath) = server.id == child.server.id &&
+        (path == "/" || child.path == path || child.path.startsWith("$path/"))
+
+    fun ancestors(): List<String> = buildList {
+        add(prefix + "/")
+        var slash = path.indexOf('/', 1)
+        while (slash >= 0) {
+            add(prefix + path.substring(0, slash))
+            slash = path.indexOf('/', slash + 1)
+        }
+        if (path != "/") add(documentId)
+    }
+}

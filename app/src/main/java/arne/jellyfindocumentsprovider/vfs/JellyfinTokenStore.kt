@@ -1,36 +1,49 @@
 package arne.jellyfindocumentsprovider.vfs
 
 import android.content.Context
-import arne.jellyfindocumentsprovider.common.encryptedPrefs
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import java.util.concurrent.ConcurrentHashMap
 
-object JellyfinTokenStore {
-    private fun key(serverUuid: String) = "jellyfin_token_$serverUuid"
+internal object JellyfinTokenStore {
+    private val cache = ConcurrentHashMap<String, String>()
+    @Volatile private var prefs: SharedPreferences? = null
 
-    fun save(context: Context, serverUuid: String, token: String) {
-        if (token.isBlank()) return
-        context.applicationContext.encryptedPrefs()
-            .edit()
-            .putString(key(serverUuid), token)
-            .apply()
+    private fun key(userId: String) = "jellyfin_token_$userId"
+
+    private fun encryptedPrefs(context: Context): SharedPreferences = prefs ?: synchronized(this) {
+        prefs ?: createEncryptedPrefs(context.applicationContext).also { prefs = it }
     }
 
-    fun resolve(context: Context, server: JellyfinServer): String {
-        val prefs = context.applicationContext.encryptedPrefs()
-        val encryptedToken = prefs.getString(key(server.uuid), null)
-        if (!encryptedToken.isNullOrBlank()) return encryptedToken
-
-        if (server.token.isNotBlank()) {
-            save(context, server.uuid, server.token)
-            return server.token
-        }
-
-        return ""
+    fun save(context: Context, userId: String, token: String) {
+        require(token.isNotBlank()) { "Empty access token" }
+        encryptedPrefs(context).edit().putString(key(userId), token).apply()
+        cache[userId] = token
     }
 
-    fun migrate(context: Context, servers: List<JellyfinServer>, saveServer: (JellyfinServer) -> Unit) {
-        servers.filter { it.token.isNotBlank() }.forEach { server ->
-            save(context, server.uuid, server.token)
-            saveServer(server.copy(token = ""))
-        }
+    fun remove(context: Context, userId: String) {
+        encryptedPrefs(context).edit().remove(key(userId)).apply()
+        cache.remove(userId)
     }
+
+    fun resolve(context: Context, server: JellyfinServer): String =
+        cache[server.uuid] ?: requireNotNull(
+            encryptedPrefs(context).getString(key(server.uuid), null)
+        ) {
+            "Sign in to Jellyfin again"
+        }.also { cache[server.uuid] = it }
+}
+
+private fun createEncryptedPrefs(context: Context): SharedPreferences {
+    val masterKey = MasterKey.Builder(context)
+        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+        .build()
+    return EncryptedSharedPreferences.create(
+        context,
+        "jellyfin_secure_prefs",
+        masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
 }

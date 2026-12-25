@@ -6,47 +6,28 @@ import org.junit.Test
 class CacheChunksTest {
 
     @Test
-    fun cacheChunksAdd() {
-        val chunks = CacheChunks()
-        chunks.add(5L..10L)
-        chunks.add(1L..3L)
-        assertEquals(2, chunks.size)
-        assertEquals(1L..3L, chunks[0])
-        assertEquals(5L..10L, chunks[1])
+    fun addMaintainsSortedDisjointRangesAndIgnoresEmpty() {
+        val chunks = CacheChunks(mutableListOf(5L..10L, 10L..9L, 1L..3L))
+        assertEquals(listOf(1L..3L, 5L..10L), chunks.toList())
+        chunks.add(4L..19L)
+        chunks.add(25L..30L)
+        chunks.add(12L..14L)
+        assertEquals(listOf(1L..19L, 25L..30L), chunks.toList())
+        assertEquals(1L..19L, chunks.offsetInChunks(19))
+        assertNull(chunks.offsetInChunks(20))
+        assertEquals(25L, chunks.nextStartAfter(19))
+        assertEquals(25L, chunks.nextStartAfter(24))
+        assertNull(chunks.nextStartAfter(25))
     }
 
     @Test
-    fun cacheChunksMerge() {
-        val chunks = CacheChunks()
-        chunks.add(5L..10L)
-        chunks.add(8L..15L)
-        assertEquals(1, chunks.size)
-        assertEquals(5L..15L, chunks[0])
-    }
-
-    @Test
-    fun cacheChunksNoGapsIn() {
-        val chunks = CacheChunks()
-        chunks.add(1L..10L)
-        assertTrue(chunks.noGapsIn(2L..5L))
-        assertFalse(chunks.noGapsIn(5L..15L))
-    }
-
-    @Test
-    fun cacheChunksOffsetInChunks() {
-        val chunks = CacheChunks()
-        chunks.add(10L..20L)
-        assertEquals(10L..20L, chunks.offsetInChunks(15L))
-        assertNull(chunks.offsetInChunks(5L))
-        assertNull(chunks.offsetInChunks(25L))
-    }
-
-    @Test
-    fun cacheChunksMergeAdjacent() {
-        val chunks = CacheChunks()
-        chunks.add(1L..5L)
-        chunks.add(6L..10L)
-        assertEquals(1, chunks.size)
-        assertEquals(1L..10L, chunks[0])
+    fun converterRoundTripsRangesAndHandlesEmptyInputs() {
+        val converter = CacheChunksConverter()
+        val original = CacheChunks(mutableListOf(1L..5L, 10L..20L, 30L..40L))
+        val restored = converter.convertToEntityProperty(converter.convertToDatabaseValue(original))
+        assertEquals(original.toList(), restored.toList())
+        assertTrue(converter.convertToEntityProperty(null).isEmpty())
+        assertTrue(converter.convertToEntityProperty("").isEmpty())
+        assertEquals("", converter.convertToDatabaseValue(CacheChunks()))
     }
 }

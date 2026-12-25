@@ -3,13 +3,11 @@ package arne.jellyfindocumentsprovider.data.repository
 import arne.jellyfindocumentsprovider.vfs.VirtualFile
 
 interface VirtualFileRepository {
-    fun findAll(): List<VirtualFile>
-    fun findAllByLibId(libId: String, serverId: Long): List<VirtualFile>
-    fun findAllByLibIdNotInAlbum(libId: String, serverId: Long): List<VirtualFile>
-    fun findAllByAlbumId(albumId: String, serverId: Long): List<VirtualFile>
-    fun findByDocumentId(documentId: String, serverId: Long): VirtualFile?
+    fun childPaths(libId: String, serverId: Long, parent: String?): Array<String>
+    fun children(libId: String, serverId: Long, parent: String?): List<VirtualFile>
+    fun findByPath(libId: String, serverId: Long, path: String): VirtualFile?
     fun countByServerId(serverId: Long): Long
-    fun count(): Long
-    fun put(vararg files: VirtualFile)
+    fun put(files: Collection<VirtualFile>)
     fun removeByLibId(libId: String, serverId: Long)
+    fun removeByServerId(serverId: Long)
 }

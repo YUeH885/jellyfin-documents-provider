@@ -3,17 +3,16 @@ package arne.jellyfindocumentsprovider.data.repository
 import arne.jellyfindocumentsprovider.vfs.ItemRecord
 import arne.jellyfindocumentsprovider.vfs.ItemRecord_
 import io.objectbox.Box
-import io.objectbox.kotlin.query
-import io.objectbox.query.QueryBuilder
+import io.objectbox.query.QueryBuilder.StringOrder.CASE_SENSITIVE
 
 class ObjectBoxItemRecordRepository(
     private val box: Box<ItemRecord>
 ) : ItemRecordRepository {
-    override fun findByDocumentId(documentId: String) = box.query {
-        equal(ItemRecord_.documentId, documentId, QueryBuilder.StringOrder.CASE_SENSITIVE)
-    }.findFirst()
+    override fun findByDocumentIds(ids: List<String>) = ids.chunked(1000).flatMap { batch ->
+        box.query().`in`(ItemRecord_.documentId, batch.toTypedArray(), CASE_SENSITIVE).build().use { it.find() }
+    }
 
-    override fun put(vararg records: ItemRecord) {
-        box.put(records.toList())
+    override fun put(records: Collection<ItemRecord>) {
+        box.put(records)
     }
 }

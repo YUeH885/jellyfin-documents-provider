@@ -1,44 +1,36 @@
 package arne.jellyfindocumentsprovider.data
 
 import android.content.Context
-import android.preference.PreferenceManager
-import arne.jellyfindocumentsprovider.common.HighResThumbnailToggle
-import arne.jellyfindocumentsprovider.common.PrefKeys
-import arne.jellyfindocumentsprovider.common.getEnum
-import arne.jellyfindocumentsprovider.data.repository.ObjectBoxAlbumInfoRepository
 import arne.jellyfindocumentsprovider.data.repository.ObjectBoxCacheInfoRepository
+import arne.jellyfindocumentsprovider.data.repository.ObjectBoxFolderInfoRepository
 import arne.jellyfindocumentsprovider.data.repository.ObjectBoxItemRecordRepository
 import arne.jellyfindocumentsprovider.data.repository.ObjectBoxServerRepository
-import arne.jellyfindocumentsprovider.data.repository.ObjectBoxThumbCacheRepository
 import arne.jellyfindocumentsprovider.data.repository.ObjectBoxVirtualFileRepository
+import arne.jellyfindocumentsprovider.vfs.CacheInfo
 import arne.jellyfindocumentsprovider.vfs.FilesystemService
-import arne.jellyfindocumentsprovider.vfs.JellyfinApi
+import arne.jellyfindocumentsprovider.vfs.FolderInfo
+import arne.jellyfindocumentsprovider.vfs.ItemRecord
 import arne.jellyfindocumentsprovider.vfs.JellyfinServer
-import arne.jellyfindocumentsprovider.vfs.JellyfinTokenStore
-import arne.jellyfindocumentsprovider.vfs.ObjectBox
+import arne.jellyfindocumentsprovider.vfs.MyObjectBox
+import arne.jellyfindocumentsprovider.vfs.VirtualFile
 
 object AppDependencies {
     lateinit var repos: AppRepos
-    lateinit var apiFactory: (JellyfinServer) -> JellyfinApi
+        private set
     lateinit var filesystemService: FilesystemService
+        private set
 
     fun init(context: Context) {
-        ObjectBox.init(context)
+        val appContext = context.applicationContext
+        val store = MyObjectBox.builder().androidContext(appContext).build()
         repos = AppRepos(
-            server = ObjectBoxServerRepository(ObjectBox.server),
-            virtualFile = ObjectBoxVirtualFileRepository(ObjectBox.virtualFile),
-            albumInfo = ObjectBoxAlbumInfoRepository(ObjectBox.albumInfo),
-            cacheInfo = ObjectBoxCacheInfoRepository(ObjectBox.cacheInfo),
-            thumbCache = ObjectBoxThumbCacheRepository(ObjectBox.thumbCache),
-            itemRecord = ObjectBoxItemRecordRepository(ObjectBox.itemRecord),
+            server = ObjectBoxServerRepository(store.boxFor(JellyfinServer::class.java)),
+            virtualFile = ObjectBoxVirtualFileRepository(store.boxFor(VirtualFile::class.java)),
+            folderInfo = ObjectBoxFolderInfoRepository(store.boxFor(FolderInfo::class.java)),
+            cacheInfo = ObjectBoxCacheInfoRepository(store.boxFor(CacheInfo::class.java)),
+            itemRecord = ObjectBoxItemRecordRepository(store.boxFor(ItemRecord::class.java)),
+            write = { block -> store.runInTx { block() } },
         )
-        JellyfinTokenStore.migrate(context, repos.server.findAll()) { server ->
-            repos.server.put(server)
-        }
-        apiFactory = { server -> server.asAccessor(context) }
-        filesystemService = FilesystemService(repos, apiFactory) {
-            PreferenceManager.getDefaultSharedPreferences(context)
-                .getEnum<HighResThumbnailToggle>(PrefKeys.HIGH_RES_THUMBNAIL) == HighResThumbnailToggle.ENABLED
-        }
+        filesystemService = FilesystemService(repos) { server -> server.asAccessor(appContext) }
     }
 }

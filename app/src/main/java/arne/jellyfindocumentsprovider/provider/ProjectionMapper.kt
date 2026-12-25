@@ -6,76 +6,8 @@ import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.MediaStore.Audio.AudioColumns
 import arne.jellyfindocumentsprovider.R
-import arne.jellyfindocumentsprovider.vfs.AlbumInfo
-import arne.jellyfindocumentsprovider.vfs.JellyfinServer
+import arne.jellyfindocumentsprovider.vfs.DocumentEntry
 import arne.jellyfindocumentsprovider.vfs.VPath
-import arne.jellyfindocumentsprovider.vfs.VirtualFile
-import com.maxmpz.poweramp.player.TrackProviderConsts
-
-fun emptyDirProjection(id: String, name: String) = listOf(
-    Document.COLUMN_DOCUMENT_ID to id,
-    Document.COLUMN_DISPLAY_NAME to name,
-    Document.COLUMN_MIME_TYPE to Document.MIME_TYPE_DIR,
-    Document.COLUMN_SIZE to 0,
-    Document.COLUMN_LAST_MODIFIED to 0,
-    Document.COLUMN_FLAGS to 0
-)
-
-fun AlbumInfo.asDocumentProjection(library: VPath.Library): List<Pair<String, Any?>> {
-    return listOf(
-        Document.COLUMN_DOCUMENT_ID to library.album(uuid),
-        Document.COLUMN_DISPLAY_NAME to name,
-        Document.COLUMN_MIME_TYPE to Document.MIME_TYPE_DIR,
-        Document.COLUMN_SIZE to 0,
-        Document.COLUMN_LAST_MODIFIED to 0,
-        Document.COLUMN_FLAGS to 0
-    )
-}
-
-fun VirtualFile.asDocumentProjection(): List<Pair<String, Any?>> {
-    val item = item.target
-    return listOfNotNull(
-        Document.COLUMN_DOCUMENT_ID to providerId,
-        Document.COLUMN_DISPLAY_NAME to item.name,
-        Document.COLUMN_SIZE to item.size,
-        Document.COLUMN_MIME_TYPE to item.mimeType,
-        Document.COLUMN_LAST_MODIFIED to item.lastModified,
-        Document.COLUMN_FLAGS to Document.FLAG_SUPPORTS_THUMBNAIL,
-        TrackProviderConsts.COLUMN_FLAGS to TrackProviderConsts.FLAG_HAS_LYRICS,
-
-        AudioColumns.DURATION to item.duration,
-        AudioColumns.TITLE to item.title,
-        AudioColumns.ALBUM to item.album,
-        AudioColumns.TRACK to item.track,
-        AudioColumns.ARTIST to item.artist,
-        AudioColumns.BITRATE to item.bitrate,
-        AudioColumns.YEAR to item.year,
-        VirtualFile::isFavorite.name to isFavorite,
-    )
-}
-
-fun JellyfinServer.getLibrariesProjection(user: VPath.User) = library.entries.map { (id, name) ->
-    listOf(
-        Document.COLUMN_DOCUMENT_ID to user.library(id),
-        Document.COLUMN_DISPLAY_NAME to name,
-        Document.COLUMN_MIME_TYPE to Document.MIME_TYPE_DIR,
-        Document.COLUMN_SIZE to 0,
-        Document.COLUMN_LAST_MODIFIED to 0,
-        Document.COLUMN_FLAGS to 0
-    )
-}
-
-fun rootProjection(credentialId: VPath, serverName: String, username: String, lastUpdate: Long) = listOf(
-    Root.COLUMN_ROOT_ID to credentialId,
-    Root.COLUMN_DOCUMENT_ID to credentialId,
-    Root.COLUMN_SUMMARY to username,
-    Root.COLUMN_TITLE to serverName,
-    Document.COLUMN_LAST_MODIFIED to lastUpdate,
-    Root.COLUMN_FLAGS to Root.FLAG_SUPPORTS_IS_CHILD,
-    Root.COLUMN_MIME_TYPES to null,
-    Root.COLUMN_AVAILABLE_BYTES to 0,
-    Root.COLUMN_ICON to R.drawable.ic_launcher_foreground
-)
 
 private val DEFAULT_DOCUMENT_PROJECTION: Array<String> = arrayOf(
     Document.COLUMN_DOCUMENT_ID,
@@ -87,29 +19,70 @@ private val DEFAULT_DOCUMENT_PROJECTION: Array<String> = arrayOf(
     Document.COLUMN_ICON,
 )
 
-fun Array<String>?.toProjection(): Array<String> {
-    return if (this.isNullOrEmpty()) {
-        DEFAULT_DOCUMENT_PROJECTION
-    } else {
-        this
+internal class DocumentProjection(projection: Array<String>?) {
+    val columns = projection?.takeIf { it.isNotEmpty() } ?: DEFAULT_DOCUMENT_PROJECTION
+    val needsMetadata = columns.any {
+        when (it) {
+            Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_FLAGS, Document.COLUMN_ICON -> false
+            else -> true
+        }
+    }
+
+    fun cursor(entries: List<DocumentEntry>): Cursor = MatrixCursor(columns, entries.size).apply {
+        for (entry in entries) {
+            val row = newRow()
+            for (column in columns) row.add(entry.value(column))
+        }
     }
 }
 
-fun List<List<Pair<String, Any?>>>.asAndroidMatrixCursor() =
-    this.asAndroidMatrixCursor(flatten().map { it.first }.toSet().toTypedArray())
+internal fun DocumentEntry.value(column: String): Any? = when (column) {
+    Document.COLUMN_DOCUMENT_ID -> documentId
+    Document.COLUMN_DISPLAY_NAME -> directoryName ?: documentId.substringAfterLast('/')
+    Document.COLUMN_MIME_TYPE -> item?.mimeType ?: Document.MIME_TYPE_DIR
+    Document.COLUMN_SIZE -> item?.size ?: 0L
+    Document.COLUMN_LAST_MODIFIED -> item?.lastModified ?: 0L
+    Document.COLUMN_FLAGS -> 0
+    AudioColumns.DURATION -> item?.duration
+    AudioColumns.TITLE -> item?.title
+    AudioColumns.ALBUM -> item?.album
+    AudioColumns.TRACK -> item?.track
+    AudioColumns.ARTIST -> item?.artist
+    AudioColumns.BITRATE -> item?.bitrate
+    AudioColumns.YEAR -> item?.year
+    else -> null
+}
 
-fun List<List<Pair<String, Any?>>>.asAndroidMatrixCursor(projections: Array<String>?): Cursor {
-    val cols = projections.toProjection()
-    return MatrixCursor(cols).also { c ->
-        val colSet = cols.toSet()
-        forEach { row ->
-            c.newRow().also { rowBuilder ->
-                row.forEach { (key, value) ->
-                    if (key in colSet) {
-                        rowBuilder.add(key, value)
-                    }
-                }
-            }
+private val DEFAULT_ROOT_PROJECTION = arrayOf(
+    Root.COLUMN_ROOT_ID,
+    Root.COLUMN_DOCUMENT_ID,
+    Root.COLUMN_SUMMARY,
+    Root.COLUMN_TITLE,
+    Root.COLUMN_FLAGS,
+    Root.COLUMN_MIME_TYPES,
+    Root.COLUMN_AVAILABLE_BYTES,
+    Root.COLUMN_ICON,
+)
+
+internal fun List<VPath>.rootCursor(projection: Array<String>?): Cursor {
+    val columns = projection?.takeIf { it.isNotEmpty() } ?: DEFAULT_ROOT_PROJECTION
+    val cursor = MatrixCursor(columns, size)
+    for (root in this) {
+        val row = cursor.newRow()
+        for (column in columns) {
+            row.add(when (column) {
+                Root.COLUMN_ROOT_ID -> root.server.uuid
+                Root.COLUMN_DOCUMENT_ID -> root.documentId
+                Root.COLUMN_SUMMARY -> root.server.username
+                Root.COLUMN_TITLE -> root.server.serverName
+                Root.COLUMN_FLAGS -> Root.FLAG_SUPPORTS_IS_CHILD
+                Root.COLUMN_MIME_TYPES -> "audio/*"
+                Root.COLUMN_AVAILABLE_BYTES -> null
+                Root.COLUMN_ICON -> R.drawable.ic_launcher_foreground
+                else -> null
+            })
         }
     }
+    return cursor
 }

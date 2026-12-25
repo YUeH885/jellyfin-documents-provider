@@ -2,9 +2,12 @@ package arne.jellyfindocumentsprovider.provider
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.provider.DocumentsContract.Document
+import android.provider.DocumentsContract.Root
 import androidx.test.core.app.ApplicationProvider
-import arne.jellyfindocumentsprovider.vfs.VPath
-import arne.jellyfindocumentsprovider.vfs.VPathType
+import arne.jellyfindocumentsprovider.data.AppDependencies
+import arne.jellyfindocumentsprovider.vfs.JellyfinServer
+import java.io.FileNotFoundException
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -31,85 +34,36 @@ class DocumentsProviderInstrumentedTest {
     }
 
     @Test
-    fun vPathParse_roundTrip_works() {
-        // Verify VPath parsing works (used by DocumentsProvider internally)
-        val user = VPath.parse("user1")
-        assertNotNull(user)
-        assertEquals(VPath.User("user1"), user)
-
-        val library = VPath.parse("user1/lib1")
-        assertNotNull(library)
-        assertTrue(library is VPath.Library)
-
-        val album = VPath.parse("user1/lib1/a_album1")
-        assertNotNull(album)
-        assertTrue(album is VPath.Album)
-
-        val file = VPath.parse("user1/lib1/f_file1")
-        assertNotNull(file)
-        assertTrue(file is VPath.File)
-
-        val fileWithAlbum = VPath.parse("user1/lib1/a_album1/f_song1")
-        assertNotNull(fileWithAlbum)
-        assertTrue(fileWithAlbum is VPath.File)
-    }
-
-    @Test
-    fun vPath_toString_works() {
-        assertEquals("user1", VPath.User("user1").toString())
-        assertEquals("user1/lib1", VPath.Library("user1", "lib1").toString())
-        assertEquals("user1/lib1/a_album1", VPath.Album("user1", "lib1", "album1").toString())
-        assertEquals("user1/lib1/f_file1", VPath.File("user1", "lib1", null, "file1").toString())
-        assertEquals(
-            "user1/lib1/a_album1/f_file1",
-            VPath.File("user1", "lib1", "album1", "file1").toString()
-        )
-    }
-
-    @Test
-    fun vPath_types_areCorrect() {
-        assertEquals(VPathType.USER, VPath.User("x").type)
-        assertEquals(VPathType.LIBRARY, VPath.Library("x", "y").type)
-        assertEquals(VPathType.ALBUM, VPath.Album("x", "y", "z").type)
-        assertEquals(VPathType.FILE, VPath.File("x", "y", null, "z").type)
-    }
-
-    @Test
-    fun vPath_isChildDocument_logic() {
-        // DocumentsProvider.isChildDocument uses startsWith
-        val parent = VPath.Library("user1", "lib1").toString()
-        val child = VPath.File("user1", "lib1", null, "file1").toString()
-        assertTrue(child.startsWith(parent))
-    }
-
-    @Test
-    fun vPath_rootId_returnsUserId() {
-        assertEquals("user1", VPath.User("user1").rootId)
-        assertEquals("user1", VPath.Library("user1", "lib1").rootId)
-        assertEquals("user1", VPath.Album("user1", "lib1", "album1").rootId)
-        assertEquals("user1", VPath.File("user1", "lib1", null, "file1").rootId)
-    }
-
-    @Test
-    fun vPath_parentChain_works() {
-        val file = VPath.File("user1", "lib1", "album1", "file1")
-        val album = file.parent() as VPath.Album
-        assertEquals("album1", album.albumId)
-
-        val lib = album.parent() as VPath.Library
-        assertEquals("lib1", lib.libraryId)
-
-        val user = lib.parent() as VPath.User
-        assertEquals("user1", user.userId)
-
-        assertNull(user.parent())
-    }
-
-    @Test
-    fun projectionMapper_isAvailable() {
-        // Verify fundamental projection functions work
-        val result = emptyDirProjection("test-id", "Test Name")
-        assertTrue(result.isNotEmpty())
-        assertEquals("test-id", result.first().second)
+    fun originalPathSurvivesTreeQueriesAndPathLookup() {
+        val provider = DocumentsProvider()
+        val user = "test-${System.nanoTime()}"
+        val server = JellyfinServer(uuid = user, url = "https://example.invalid", serverName = "Test",
+            library = mapOf("lib" to "Unrelated label"), username = "test")
+        AppDependencies.repos.server.put(server)
+        try {
+            val root = provider.queryRoots(arrayOf(Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID)).use {
+                generateSequence { if (it.moveToNext()) it.getString(0) to it.getString(1) else null }
+                    .first { row -> row.first == user }.second
+            }
+            val folder = root + "Music"
+            val track = "$folder/Disc 1/01. Song.flac"
+            assertTrue(provider.isChildDocument(root, track))
+            assertTrue(provider.isChildDocument(folder, track))
+            assertFalse(provider.isChildDocument(root + "Mus", track))
+            val full = requireNotNull(provider.findDocumentPath(null, track))
+            assertEquals(user, full.rootId)
+            assertEquals(listOf(root, folder, "$folder/Disc 1", track), full.path)
+            val relative = requireNotNull(provider.findDocumentPath(folder, track))
+            assertNull(relative.rootId)
+            assertEquals(full.path.drop(1), relative.path)
+            assertThrows(FileNotFoundException::class.java) { provider.findDocumentPath(root + "Mus", track) }
+            provider.queryDocument(root, arrayOf(Document.COLUMN_DOCUMENT_ID)).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(root, it.getString(0))
+            }
+            provider.queryDocument(track, null).use { assertEquals(0, it.count) }
+        } finally {
+            AppDependencies.repos.server.removeById(server.id)
+        }
     }
 }

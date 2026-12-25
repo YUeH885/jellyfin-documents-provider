@@ -1,157 +1,91 @@
 package arne.jellyfindocumentsprovider.vfs
 
-import android.annotation.SuppressLint
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.content.Intent
-import android.preference.PreferenceManager
 import androidx.core.app.NotificationCompat
+import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
-import androidx.work.Worker
 import androidx.work.WorkerParameters
-import androidx.work.impl.utils.futures.SettableFuture
-import androidx.work.workDataOf
 import arne.jellyfindocumentsprovider.R
-import arne.jellyfindocumentsprovider.common.PowerampScanToggle
-import arne.jellyfindocumentsprovider.common.PrefKeys
-import arne.jellyfindocumentsprovider.common.getEnum
-import arne.jellyfindocumentsprovider.hacks.fromMap
-import arne.jellyfindocumentsprovider.hacks.toPropertyMap
-import arne.jellyfindocumentsprovider.ui.PROGRESS_NOTIFICATION_ID
-import com.google.common.util.concurrent.ListenableFuture
-import com.maxmpz.poweramp.player.PowerampAPI
-import com.maxmpz.poweramp.player.PowerampAPIHelper
-import kotlinx.coroutines.runBlocking
-import logcat.LogPriority
-import logcat.logcat
+import arne.jellyfindocumentsprovider.data.AppDependencies
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class DatabaseSyncWorker(appContext: Context, workerParams: WorkerParameters) :
-    Worker(appContext, workerParams) {
+    CoroutineWorker(appContext, workerParams) {
     companion object {
-        const val NOTIFICATION_CHANNEL_ID = "DatabaseSyncWorker"
+        const val NOTIFICATION_CHANNEL_ID = "library_sync"
+        private const val PROGRESS_NOTIFICATION_ID = 1
+
+        // Manual, first-connection and periodic work share the same library index.
+        private val syncLock = Mutex()
+
+        internal fun ensureNotificationChannel(context: Context) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    "Music library refresh",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
     }
 
-    val notificationManager =
+    private val notificationManager by lazy {
+        ensureNotificationChannel(applicationContext)
         applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    val notificationBuilder =
+    }
+    private val notificationBuilder by lazy {
+        ensureNotificationChannel(applicationContext)
         NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentTitle("Syncing Database")
+            .setContentTitle("Syncing music library")
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-            .setContentText("starting...")
             .setSilent(true)
-
-    @SuppressLint("RestrictedApi")
-    override fun getForegroundInfoAsync(): ListenableFuture<ForegroundInfo> {
-        val notification = notificationBuilder.build()
-        notificationManager.notify(1, notification)
-        return SettableFuture.create<ForegroundInfo?>().apply {
-            set(ForegroundInfo(PROGRESS_NOTIFICATION_ID, notification))
-        }
     }
 
-    override fun doWork(): Result {
-        val favoritesOnly = inputData.getBoolean("favorites_only", false)
-        return runBlocking {
-            sync(servers = arne.jellyfindocumentsprovider.data.AppDependencies.repos.server.findAll(), favoritesOnly)
-        }
-    }
+    override suspend fun getForegroundInfo() =
+        ForegroundInfo(PROGRESS_NOTIFICATION_ID, notificationBuilder.build())
 
-    private suspend fun sync(servers: List<JellyfinServer>, favoritesOnly: Boolean = false): Result {
-        if (servers.isEmpty()) {
-            logcat(LogPriority.WARN) {
-                "some of the credential not found"
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        syncLock.withLock {
+            val serverId = inputData.getLong(LibrarySync.SERVER_ID, 0)
+            val servers = AppDependencies.repos.server.findAll().filter {
+                it.library.isNotEmpty() && (serverId == 0L || it.id == serverId)
             }
-            return Result.failure()
-        }
-
-        setProgressAsync(
-            SyncTaskProgress(-1, servers.size).toWorkData()
-        )
-        servers.forEachIndexed { index, c ->
-            logcat {
-                "syncing server: ${c.info}"
-            }
-
-            val task = DatabaseSyncTask(
-                api = c.asAccessor(applicationContext),
-                repos = arne.jellyfindocumentsprovider.data.AppDependencies.repos,
-                credential = c,
-                context = applicationContext,
-            )
-            val title = if (favoritesOnly) "Favorites" else "Syncing Database"
-            if (favoritesOnly) {
-                task.syncFavorites { text, proceed, total ->
-                    notificationManager.notify(
-                        PROGRESS_NOTIFICATION_ID,
-                        notificationBuilder
-                            .setProgress(total, proceed, false)
-                            .setContentTitle("[${index + 1}/${servers.size}] $title ${c.info}")
-                            .setContentText(text)
-                            .build()
-                    )
-                    val percent = if (total <= 0) -1 else 100 * proceed / total
-                    setProgressAsync(
-                        SyncTaskProgress(proceed, total).toWorkData()
-                    )
+            val silent = LibrarySync.PERIODIC in tags || !notificationManager.areNotificationsEnabled()
+            var complete = true
+            try {
+                servers.forEachIndexed { index, server ->
+                    val task = DatabaseSyncTask(server.asAccessor(applicationContext), AppDependencies.repos, server)
+                    val synced = task.sync { text, current, total ->
+                        if (!silent) {
+                            notificationManager.notify(
+                                PROGRESS_NOTIFICATION_ID,
+                                notificationBuilder
+                                    .setProgress(total.coerceAtLeast(0), current, total <= 0)
+                                    .setContentTitle("[${index + 1}/${servers.size}] Syncing ${server.name}")
+                                    .setContentText(text)
+                                    .build()
+                            )
+                        }
+                    }
+                    if (!synced) complete = false
                 }
-            } else {
-                task.sync { text, proceed, total ->
-                    notificationManager.notify(
-                        PROGRESS_NOTIFICATION_ID,
-                        notificationBuilder
-                            .setProgress(total, proceed, false)
-                            .setContentTitle("[${index + 1}/${servers.size}] $title ${c.info}")
-                            .setContentText(text)
-                            .build()
-                    )
-                    val percent = if (total <= 0) -1 else 100 * proceed / total
-                    setProgressAsync(
-                        SyncTaskProgress(proceed, total).toWorkData()
-                    )
-                }
+            } finally {
+                if (!silent) notificationManager.cancel(PROGRESS_NOTIFICATION_ID)
             }
-        }
-
-        notificationManager.cancel(PROGRESS_NOTIFICATION_ID)
-
-        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-        if (prefs.getEnum<PowerampScanToggle>(PrefKeys.POWERAMP_SCAN_ON_SYNC) == PowerampScanToggle.ENABLED) {
-            notifyPowerampScan(applicationContext)
-        }
-
-        return Result.success()
-    }
-
-    private fun notifyPowerampScan(context: Context) {
-        try {
-            val cn = PowerampAPIHelper.getScannerServiceComponentName(context)
-            val intent = Intent(PowerampAPI.Scanner.ACTION_SCAN_DIRS).apply {
-                component = cn
-                putExtra(PowerampAPI.Scanner.EXTRA_SCAN_PROVIDERS, true)
-                putExtra(PowerampAPI.Scanner.EXTRA_PROVIDER, "arne.jellyfindocumentsprovider")
-                putExtra(PowerampAPI.Scanner.EXTRA_CAUSE, "sync_complete")
+            when {
+                complete -> Result.success()
+                serverId != 0L && runAttemptCount < 2 -> Result.retry()
+                else -> Result.failure()
             }
-            context.startService(intent)
-        } catch (e: Exception) {
-            logcat(LogPriority.DEBUG) { "notifyPowerampScan: ${e.message}" }
-        }
-    }
-
-    @Suppress("ArrayInDataClass")
-    data class SyncTaskProgress(
-        val current: Int,
-        val total: Int,
-        val step: Int = 0,
-        val totalSteps: Int = 0,
-    ) {
-        fun toWorkData() = workDataOf(*this.toPropertyMap().toList().toTypedArray())
-
-        companion object {
-            fun fromWorkData(data: Map<String, Any>) = fromMap<SyncTaskProgress>(data)
         }
     }
 }

@@ -2,70 +2,63 @@ package arne.jellyfindocumentsprovider.vfs
 
 import io.objectbox.converter.PropertyConverter
 
-open class CacheChunks(
-    private val comparator: Comparator<LongRange> = compareBy { it.first },
+class CacheChunks(
     private val innerList: MutableList<LongRange> = mutableListOf(),
 ) : List<LongRange> by innerList {
+    init {
+        if (innerList.isNotEmpty()) {
+            val ranges = innerList.toList()
+            innerList.clear()
+            ranges.forEach(::add)
+        }
+    }
 
     @Synchronized
     fun add(element: LongRange) {
-        val index = innerList.binarySearch(element, comparator).let { if (it < 0) -it - 1 else it }
-        innerList.add(index, element)
-        merge()
+        if (element.isEmpty()) return
+        // Ranges stay sorted and disjoint. Sequential writes usually extend just one range.
+        val found = innerList.binarySearch { it.first.compareTo(element.first) }
+        var index = if (found < 0) -found - 1 else found
+        if (index > 0 && innerList[index - 1].last >= element.first - 1) index--
+        var start = element.first
+        var end = element.last
+        if (index == size || innerList[index].first - 1 > end) {
+            innerList.add(index, element)
+            return
+        }
+        start = minOf(start, innerList[index].first)
+        end = maxOf(end, innerList[index].last)
+        while (index + 1 < size && innerList[index + 1].first - 1 <= end) {
+            end = maxOf(end, innerList.removeAt(index + 1).last)
+        }
+        innerList[index] = start..end
     }
 
     @Synchronized
     fun offsetInChunks(offset: Long): LongRange? {
-        merge()
-        return innerList.find { it.first <= offset && it.last >= offset }
-    }
-
-    private fun mergeOverlappingRanges(sortedRanges: MutableList<LongRange>): List<LongRange> {
-        val merged = mutableListOf<LongRange>()
-        var current = sortedRanges[0]
-
-        for (i in 1 until sortedRanges.size) {
-            val next = sortedRanges[i]
-
-            current = if (current.last + 1 >= next.first) { // Check for overlap
-                current.first..maxOf(current.last, next.last)
-            } else {
-                merged.add(current)
-                next
+        val index = innerList.binarySearch {
+            when {
+                offset < it.first -> 1
+                offset > it.last -> -1
+                else -> 0
             }
         }
-
-        merged.add(current)
-        return merged
+        return innerList.getOrNull(index)
     }
 
     @Synchronized
-    protected fun merge() {
-        if (innerList.isEmpty() || innerList.size == 1) return
-        val nList = mergeOverlappingRanges(this.innerList)
-        innerList.clear()
-        innerList.addAll(nList)
+    fun nextStartAfter(offset: Long): Long? {
+        val found = innerList.binarySearch { it.first.compareTo(offset + 1) }
+        val index = if (found < 0) -found - 1 else found
+        return innerList.getOrNull(index)?.first
     }
-
-//    fun gaps(): List<LongRange> {
-//        merge()
-//        val gaps = mutableListOf<LongRange>()
-//
-//        for (i in 0 until innerList.size - 1) {
-//            gaps.add((innerList[i].last + 1) until innerList[i + 1].first)
-//        }
-//        return gaps.toList()
-//    }
 
     @Synchronized
-    fun noGapsIn(range: LongRange): Boolean {
-        merge()
-        return innerList.any { it.contains(range.first) && it.contains(range.last) }
-    }
+    fun snapshot(): CacheChunks = CacheChunks(innerList.toMutableList())
 }
 
-class CacheChunksConverter : PropertyConverter<List<LongRange>, String> {
-    override fun convertToEntityProperty(databaseValue: String?): List<LongRange> {
+class CacheChunksConverter : PropertyConverter<CacheChunks, String> {
+    override fun convertToEntityProperty(databaseValue: String?): CacheChunks {
         return CacheChunks(innerList = databaseValue?.split(';')?.filter { it.isNotBlank() }
             ?.map {
                 val split = it.split(',').map { s -> s.trim().toLong() }
@@ -73,7 +66,7 @@ class CacheChunksConverter : PropertyConverter<List<LongRange>, String> {
             }?.toMutableList() ?: mutableListOf())
     }
 
-    override fun convertToDatabaseValue(cc: List<LongRange>?): String {
+    override fun convertToDatabaseValue(cc: CacheChunks?): String {
         return cc?.joinToString(";") {
             it.first.toString() + "," + it.last
         } ?: ""

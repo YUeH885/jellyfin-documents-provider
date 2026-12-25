@@ -1,44 +1,58 @@
 package arne.jellyfindocumentsprovider.vfs
 
-import org.jellyfin.sdk.model.api.BaseItemDtoQueryResult
+import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.jellyfin.sdk.model.api.BaseItemDtoQueryResult
 
-typealias FileStreamFactory = suspend (start: Long, end: Long?) -> JellyfinApi.Stream
+internal class InvalidRangeResponse(message: String) : IOException(message)
+
+class CancelSignal {
+    private val latch = CountDownLatch(1)
+    @Volatile var isCancelled = false
+        private set
+    private var onCancel: (() -> Unit)? = null
+
+    fun attach(action: () -> Unit) {
+        val runNow = synchronized(this) {
+            if (isCancelled) true else {
+                onCancel = action
+                false
+            }
+        }
+        if (runNow) action()
+    }
+
+    fun clear() {
+        synchronized(this) { onCancel = null }
+    }
+
+    fun cancel() {
+        val action = synchronized(this) {
+            if (isCancelled) return
+            isCancelled = true
+            val current = onCancel
+            onCancel = null
+            current
+        }
+        latch.countDown()
+        action?.invoke()
+    }
+
+    fun sleepOrCancelled(millis: Long): Boolean = latch.await(millis, TimeUnit.MILLISECONDS)
+}
+
+typealias FileStreamFactory = (start: Long, end: Long, cancel: CancelSignal) -> JellyfinApi.Stream
 
 interface JellyfinApi {
     data class Stream(
         val inputStream: InputStream,
-        val length: Long,
-        val type: Type,
-        val range: LongRange?
-    ) {
-        enum class Type {
-            FILE, AUDIO_STREAM
-        }
-    }
+        val range: LongRange?,
+        val totalLength: Long? = null,
+    )
 
     suspend fun queryAudioItems(parentId: String, startIndex: Int = 0, limit: Int = 100): BaseItemDtoQueryResult?
 
-    suspend fun queryFavoriteAudioItems(parentId: String, startIndex: Int = 0, limit: Int = 100): BaseItemDtoQueryResult?
-
-    suspend fun downloadThumbnail(itemId: String, width: Int? = 250, height: Int? = 250): ByteArray?
-
-    suspend fun streamThumbnail(itemId: String, width: Int? = 250, height: Int? = 250): Stream?
-
-    suspend fun getAudioStreamFactory(itemId: String, bps: Int): FileStreamFactory
-
-    fun getDownloadStreamFactory(itemId: String): FileStreamFactory
-
-    suspend fun getItemNameById(id: String): String?
-
-    suspend fun getLyrics(itemId: String): String?
-
-    suspend fun reportPlaybackStart(itemId: String, playSessionId: String? = null)
-
-    suspend fun reportPlaybackProgress(itemId: String, playSessionId: String?, positionTicks: Long? = null, isPaused: Boolean)
-
-    suspend fun reportPlaybackStopped(itemId: String, playSessionId: String? = null, positionTicks: Long? = null)
-
-    suspend fun markFavoriteItem(itemId: String)
-    suspend fun unmarkFavoriteItem(itemId: String)
+    fun getAudioStreamFactory(itemId: String): FileStreamFactory
 }

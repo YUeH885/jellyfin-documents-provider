@@ -1,141 +1,77 @@
 package arne.jellyfindocumentsprovider.vfs
 
-import android.graphics.Point
 import arne.jellyfindocumentsprovider.data.AppRepos
-import arne.jellyfindocumentsprovider.provider.emptyDirProjection
-import arne.jellyfindocumentsprovider.provider.asDocumentProjection
-import arne.jellyfindocumentsprovider.provider.getLibrariesProjection
-import arne.jellyfindocumentsprovider.provider.rootProjection
-import kotlinx.coroutines.runBlocking
-import logcat.LogPriority
-import logcat.logcat
+
+internal data class DocumentEntry(
+    val documentId: String,
+    val directoryName: String? = null,
+    val item: ItemRecord? = null,
+)
 
 class FilesystemService(
     private val repos: AppRepos,
     private val apiFactory: (JellyfinServer) -> JellyfinApi,
-    private val highResThumbnails: () -> Boolean = { false },
 ) {
-    fun resolveName(vpath: VPath): String? {
-        return when (vpath) {
-            is VPath.User -> repos.server.findByUUID(vpath.id)?.let { "${it.name}@${it.serverName}" }
-            is VPath.Library -> repos.server.findByLibraryId(vpath.id)?.library?.get(vpath.id)
-            is VPath.Album -> {
-                val serverId = repos.server.findByUUID(vpath.rootId)?.id ?: return null
-                repos.albumInfo.findAlbumByUUID(vpath.id, serverId).firstOrNull()?.name
-            }
-            is VPath.File -> {
-                val serverId = repos.server.findByUUID(vpath.rootId)?.id ?: return null
-                repos.virtualFile.findByDocumentId(vpath.id, serverId)?.item?.target?.name
-            }
-        }
-    }
+    internal fun resolve(document: String?) = DocumentTree(repos.server.findAll()).resolve(document)
 
-    fun getRoots(): List<List<Pair<String, Any?>>> {
+    internal fun getRoots(): List<VPath> {
         val servers = repos.server.findAll()
-        logcat { "FilesystemService.getRoots(): amount of servers = ${servers.size}" }
-        return servers.map { rootProjection(VPath.User(it.uuid), it.serverName, it.username, it.lastUpdateAt) }
+        val tree = DocumentTree(servers)
+        return servers.map(tree::root)
     }
 
-    fun getChildren(document: VPath): List<List<Pair<String, Any?>>> {
-        logcat(LogPriority.DEBUG) { "FilesystemService.getChildren(parent = $document)" }
-        return when (document) {
-            is VPath.User -> repos.server.findByUUID(document.id)
-                ?.getLibrariesProjection(document) ?: emptyList()
-
-            is VPath.Library -> {
-                val serverId = repos.server.findByUUID(document.userId)?.id ?: return emptyList()
-                (
-                    repos.virtualFile.findAllByLibIdNotInAlbum(libId = document.id, serverId = serverId)
-                        .map { it.asDocumentProjection() } +
-                    repos.albumInfo.findAllByLibId(libId = document.id, serverId = serverId)
-                        .map { it.asDocumentProjection(document) }
-                )
-            }
-
-            is VPath.Album -> {
-                val serverId = repos.server.findByUUID(document.userId)?.id ?: return emptyList()
-                repos.virtualFile.findAllByAlbumId(document.id, serverId = serverId)
-                    .map { it.asDocumentProjection() }
-            }
-
-            is VPath.File -> emptyList()
-        }
-    }
-
-    fun getOne(doc: VPath): List<List<Pair<String, Any?>>> {
-        return listOf(
-            when (doc) {
-                is VPath.File -> {
-                    val serverId = repos.server.findByUUID(doc.rootId)?.id ?: 0L
-                    repos.virtualFile.findByDocumentId(doc.id, serverId)
-                        ?.asDocumentProjection() ?: emptyList()
+    internal fun getChildren(documentId: String?, includeMetadata: Boolean): List<DocumentEntry> {
+        val doc = resolve(documentId) ?: return emptyList()
+        val parent = doc.path.takeUnless { it == "/" }
+        val server = doc.server
+        // Multiple selected libraries can share a physical parent directory.
+        val seen = HashSet<String>()
+        return buildList {
+            for (lib in server.library.keys) {
+                for (folder in repos.folderInfo.children(lib, server.id, parent)) {
+                    if (seen.add(folder.path)) add(DocumentEntry(doc.documentIdFor(folder.path), folder.name))
                 }
-                else -> emptyDirProjection(doc.id, resolveName(doc) ?: "")
-            }
-        )
-    }
-
-    fun thumbnailFromCacheOrRemote(doc: VPath, sizeHint: Point?): ByteArray? {
-        if (doc !is VPath.File) return null
-        val serverId = repos.server.findByUUID(doc.rootId)?.id ?: return null
-        val vf = repos.virtualFile.findByDocumentId(doc.id, serverId) ?: return null
-
-        val item = vf.item.target
-        val tc = if (item.albumId == null) item.thumbCache
-            else repos.albumInfo.findAlbumByUUID(item.albumId, vf.serverId).firstOrNull()?.thumbCache
-
-        if (tc == null) return null
-
-        val uuid = item.albumId ?: vf.documentId
-        val thumbCache = tc.target
-        if (thumbCache.notExists) return null
-
-        return thumbCache.data ?: runBlocking {
-            try {
-                val api = apiFactory(vf.server.target)
-                val w = if (highResThumbnails()) null else sizeHint?.x
-                val h = if (highResThumbnails()) null else sizeHint?.y
-                val data = ThumbnailFetchCoordinator.fetch(uuid) {
-                    api.downloadThumbnail(
-                        itemId = uuid,
-                        width = w,
-                        height = h
-                    )
+                if (includeMetadata) {
+                    for (file in repos.virtualFile.children(lib, server.id, parent)) {
+                        if (seen.add(file.sourcePath)) {
+                            add(DocumentEntry(doc.documentIdFor(file.sourcePath), item = file.item.target))
+                        }
+                    }
+                } else {
+                    for (path in repos.virtualFile.childPaths(lib, server.id, parent)) {
+                        if (seen.add(path)) add(DocumentEntry(doc.documentIdFor(path)))
+                    }
                 }
-                thumbCache.update {
-                    checkedServer = true
-                    if (data != null) this.data = data
-                }
-                data
-            } catch (e: Exception) {
-                logcat(LogPriority.ERROR) { "Failed to download thumbnail: ${e.message}" }
-                null
             }
         }
     }
 
-    fun streamThumbnail(doc: VPath, sizeHint: Point?): JellyfinApi.Stream? {
-        val w = if (highResThumbnails()) null else sizeHint?.x
-        val h = if (highResThumbnails()) null else sizeHint?.y
-        return when (doc) {
-            is VPath.File -> {
-                val serverId = repos.server.findByUUID(doc.rootId)?.id ?: return null
-                val vf = repos.virtualFile.findByDocumentId(doc.id, serverId) ?: return null
-                val api = apiFactory(vf.server.target)
-                runBlocking {
-                    api.streamThumbnail(vf.documentId, w, h)
-                }
-            }
-            else -> null
+    internal fun getOne(documentId: String?, includeMetadata: Boolean): DocumentEntry? {
+        val doc = resolve(documentId) ?: return null
+        if (doc.path == "/") return DocumentEntry(doc.documentId, doc.server.name)
+        findFile(doc)?.let { file ->
+            return DocumentEntry(doc.documentId, item = if (includeMetadata) file.item.target else null)
         }
+        val folder = doc.server.library.keys.firstNotNullOfOrNull {
+            repos.folderInfo.find(it, doc.server.id, doc.path)
+        } ?: return null
+        return DocumentEntry(doc.documentId, folder.name)
     }
 
-    fun getAudioStreamFactory(doc: VPath, bps: Int?): Triple<FileStreamFactory, VirtualFile, Int>? {
-        if (doc !is VPath.File) return null
-        val serverId = repos.server.findByUUID(doc.rootId)?.id ?: return null
-        val vf = repos.virtualFile.findByDocumentId(doc.id, serverId) ?: return null
-        val api = apiFactory(vf.server.target)
-        val fsf = runBlocking { api.getAudioStreamFactory(doc.id, bps ?: -1) }
-        return Triple(fsf, vf, bps ?: -1)
+    fun isChild(parent: String?, document: String?): Boolean {
+        val tree = DocumentTree(repos.server.findAll())
+        val ancestor = tree.resolve(parent) ?: return false
+        val child = tree.resolve(document) ?: return false
+        return ancestor.contains(child)
+    }
+
+    private fun findFile(doc: VPath): VirtualFile? = doc.server.library.keys.firstNotNullOfOrNull {
+        repos.virtualFile.findByPath(it, doc.server.id, doc.path)
+    }
+
+    fun openAudio(documentId: String): Pair<VirtualFile, FileStreamFactory>? {
+        val doc = resolve(documentId) ?: return null
+        val vf = findFile(doc) ?: return null
+        return vf to apiFactory(doc.server).getAudioStreamFactory(vf.documentId)
     }
 }

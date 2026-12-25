@@ -1,70 +1,60 @@
 package arne.jellyfindocumentsprovider.vfs
 
 import android.content.Context
+import arne.jellyfindocumentsprovider.BuildConfig
+import arne.jellyfindocumentsprovider.vfs.JellyfinApi.Stream
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import logcat.LogPriority
 import logcat.logcat
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.jellyfin.sdk.Jellyfin
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.ApiClient.Companion.HEADER_ACCEPT
-import org.jellyfin.sdk.api.client.Response
 import org.jellyfin.sdk.api.client.extensions.audioApi
-import org.jellyfin.sdk.api.client.extensions.imageApi
-import org.jellyfin.sdk.api.client.extensions.itemsApi
 import org.jellyfin.sdk.api.client.extensions.libraryApi
-import org.jellyfin.sdk.api.client.extensions.lyricsApi
-import org.jellyfin.sdk.api.client.extensions.playStateApi
-import org.jellyfin.sdk.api.client.extensions.quickConnectApi
-import org.jellyfin.sdk.api.client.extensions.systemApi
-import org.jellyfin.sdk.api.client.extensions.userApi
-import org.jellyfin.sdk.api.client.extensions.userLibraryApi
-import org.jellyfin.sdk.api.client.extensions.userViewsApi
+import org.jellyfin.sdk.api.client.extensions.userViewApi
 import org.jellyfin.sdk.api.client.util.AuthorizationHeaderBuilder
 import org.jellyfin.sdk.createJellyfin
 import org.jellyfin.sdk.model.ClientInfo
-import org.jellyfin.sdk.model.UUID
-import org.jellyfin.sdk.model.api.AuthenticateUserByName
 import org.jellyfin.sdk.model.api.BaseItemDtoQueryResult
 import org.jellyfin.sdk.model.api.BaseItemKind
-import org.jellyfin.sdk.model.api.QuickConnectDto
-import org.jellyfin.sdk.model.api.QuickConnectResult
-import org.jellyfin.sdk.model.api.ImageType
 import org.jellyfin.sdk.model.api.ItemFields
 import org.jellyfin.sdk.model.api.ItemSortBy
-import org.jellyfin.sdk.model.api.LyricDto
-import org.jellyfin.sdk.model.api.LyricLine
-import org.jellyfin.sdk.model.api.PlayMethod
-import org.jellyfin.sdk.model.api.PlaybackOrder
-import org.jellyfin.sdk.model.api.RepeatMode
 import org.jellyfin.sdk.model.api.SortOrder
-import org.jellyfin.sdk.model.api.PlaybackProgressInfo
-import org.jellyfin.sdk.model.api.PlaybackStartInfo
-import org.jellyfin.sdk.model.api.PlaybackStopInfo
 import org.jellyfin.sdk.model.api.request.GetItemsRequest
 import org.jellyfin.sdk.model.serializer.toUUID
-import arne.jellyfindocumentsprovider.vfs.JellyfinApi.Stream
-import java.io.ByteArrayInputStream
-import java.util.concurrent.TimeUnit
 
-class JellyfinAccessor(val ctx: Context, val credential: JellyfinServer) : JellyfinApi {
-    private val api: ApiClient = createJellyfin(ctx).createApi(
-        baseUrl = credential.url,
-        accessToken = JellyfinTokenStore.resolve(ctx, credential),
-    )
+class JellyfinAccessor internal constructor(createApi: () -> ApiClient) : JellyfinApi {
+    private val api by lazy(createApi)
 
-    private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+    constructor(ctx: Context, credential: JellyfinServer, accessToken: String? = null) : this({
+        createJellyfin(ctx).createApi(
+            baseUrl = credential.url,
+            accessToken = accessToken ?: JellyfinTokenStore.resolve(ctx, credential),
+        )
+    })
 
     suspend fun libraries() =
-        api.userViewsApi.getUserViews().content.items
+        api.userViewApi.getUserViews().content.items
 
     companion object {
-        @JvmStatic
-        fun createJellyfin(ctx: Context) = createJellyfin {
-            context = ctx
-            clientInfo = ClientInfo("JellyfinDocumentsProvider", version = "in-dev")
+        // Mechanical HDD spin-up on a NAS can take 5-15 seconds; cancelled calls still abort immediately.
+        private val okHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+        private val contentRangeRegex = Regex("""bytes (\d+)-(\d+)/(\d+|\*)""")
+        @Volatile private var jellyfin: Jellyfin? = null
+
+        internal fun createJellyfin(ctx: Context): Jellyfin = jellyfin ?: synchronized(this) {
+            jellyfin ?: createJellyfin {
+                context = ctx.applicationContext
+                clientInfo = ClientInfo("JellyfinDocumentsProvider", version = BuildConfig.VERSION_NAME)
+            }.also { jellyfin = it }
         }
     }
 
@@ -72,7 +62,7 @@ class JellyfinAccessor(val ctx: Context, val credential: JellyfinServer) : Jelly
         parentId: String, startIndex: Int, limit: Int
     ): BaseItemDtoQueryResult? {
         return try {
-            api.itemsApi.getItems(
+            api.libraryApi.getItems(
                 GetItemsRequest(
                     sortBy = listOf(ItemSortBy.SORT_NAME),
                     sortOrder = setOf(SortOrder.ASCENDING),
@@ -80,364 +70,85 @@ class JellyfinAccessor(val ctx: Context, val credential: JellyfinServer) : Jelly
                     recursive = true,
                     fields = setOf(
                         ItemFields.DATE_CREATED,
-                        ItemFields.SORT_NAME,
-                        ItemFields.MEDIA_STREAMS,
+                        ItemFields.PATH,
                         ItemFields.MEDIA_SOURCES,
                     ),
-                    enableUserData = true,
+                    enableUserData = false,
                     startIndex = startIndex,
-                    imageTypeLimit = 1,
-                    enableImageTypes = setOf(ImageType.PRIMARY),
+                    enableImages = false,
                     limit = limit,
                     parentId = parentId.toUUID()
                 )
             ).content
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            logcat(LogPriority.ERROR) { "Error querying Jellyfin API: ${e.stackTraceToString()}" }
+            logcat(LogPriority.ERROR) { "Jellyfin query failed: ${e.javaClass.simpleName}: ${e.message}" }
             null
         }
     }
 
-    override suspend fun queryFavoriteAudioItems(
-        parentId: String, startIndex: Int, limit: Int
-    ): BaseItemDtoQueryResult? {
-        return try {
-            api.itemsApi.getItems(
-                GetItemsRequest(
-                    sortBy = listOf(ItemSortBy.SORT_NAME),
-                    sortOrder = setOf(SortOrder.ASCENDING),
-                    includeItemTypes = setOf(BaseItemKind.AUDIO),
-                    recursive = true,
-                    fields = setOf(
-                        ItemFields.DATE_CREATED,
-                        ItemFields.SORT_NAME,
-                        ItemFields.MEDIA_STREAMS,
-                        ItemFields.MEDIA_SOURCES,
-                    ),
-                    enableUserData = true,
-                    isFavorite = true,
-                    startIndex = startIndex,
-                    imageTypeLimit = 1,
-                    enableImageTypes = setOf(ImageType.PRIMARY),
-                    limit = limit,
-                    parentId = parentId.toUUID()
-                )
-            ).content
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR) { "Error querying Jellyfin favorites: ${e.stackTraceToString()}" }
-            null
+    override fun getAudioStreamFactory(itemId: String): FileStreamFactory {
+        val request by lazy {
+            Request.Builder()
+                .url(api.audioApi.getAudioStreamUrl(itemId.toUUID(), static = true))
+                .header("Accept", HEADER_ACCEPT)
+                .header("Authorization", AuthorizationHeaderBuilder.buildHeader(
+                    clientName = api.clientInfo.name,
+                    clientVersion = api.clientInfo.version,
+                    deviceId = api.deviceInfo.id,
+                    deviceName = api.deviceInfo.name,
+                    accessToken = api.accessToken
+                ))
+                .build()
         }
-    }
-
-    override suspend fun downloadThumbnail(itemId: String, width: Int?, height: Int?): ByteArray? {
-        try {
-            val req = api.imageApi.getItemImage(
-                itemId.toUUID(),
-                ImageType.PRIMARY,
-                fillWidth = width,
-                fillHeight = height,
-                quality = 96
-            )
-
-            if (req.status == 404) return null
-
-            return req.content
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR) {
-                "unable to get thumbnail for $itemId " +
-                        (e.message ?: "Error querying Jellyfin API: ${e.stackTraceToString()}")
+        return { start, end, cancel ->
+            val rangeValue = "bytes=$start-$end"
+            val started = System.nanoTime()
+            val baseRequest = try {
+                request
+            } catch (e: IllegalArgumentException) {
+                throw InvalidRangeResponse(e.message ?: "Missing Jellyfin credentials")
             }
-            return null
-        }
-    }
-
-    override suspend fun streamThumbnail(itemId: String, width: Int?, height: Int?) =
-        try {
-            api.imageApi.getItemImage(
-                itemId.toUUID(),
-                ImageType.PRIMARY,
-                fillWidth = width,
-                fillHeight = height,
-                quality = 96
-            ).toStream(Stream.Type.FILE)
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR) {
-                "unable to stream thumbnail for $itemId " +
-                        (e.message ?: "Error querying Jellyfin API: ${e.stackTraceToString()}")
-            }
-            null
-        }
-
-    override suspend fun getItemNameById(id: String): String? {
-        val uuid = id.toUUID()
-        logcat(LogPriority.DEBUG) { "getItemNameById: id=$uuid" }
-        return api.itemsApi.getItems(ids = setOfNotNull(uuid)).content.items?.firstOrNull()?.name
-    }
-
-    suspend fun getItemNameByUUID(id: UUID): String? =
-        getItemNameById(id.asString())
-
-
-    override suspend fun getLyrics(itemId: String): String? {
-        return try {
-            val dto = api.lyricsApi.getLyrics(itemId.toUUID()).content
-            dto?.toLrc()
-        } catch (e: Exception) {
-            logcat(LogPriority.DEBUG) { "getLyrics($itemId): ${e.message}" }
-            null
-        }
-    }
-
-    override suspend fun reportPlaybackStart(itemId: String, playSessionId: String?) {
-        api.playStateApi.reportPlaybackStart(
-            PlaybackStartInfo(
-                canSeek = true,
-                itemId = itemId.toUUID(),
-                isPaused = false,
-                isMuted = false,
-                playMethod = PlayMethod.DIRECT_PLAY,
-                playSessionId = playSessionId,
-                repeatMode = RepeatMode.REPEAT_NONE,
-                playbackOrder = PlaybackOrder.DEFAULT,
+            val call = okHttpClient.newCall(
+                baseRequest.newBuilder().header("Range", rangeValue).build()
             )
-        )
-    }
-
-    override suspend fun reportPlaybackProgress(itemId: String, playSessionId: String?, positionTicks: Long?, isPaused: Boolean) {
-        api.playStateApi.reportPlaybackProgress(
-            PlaybackProgressInfo(
-                itemId = itemId.toUUID(),
-                playSessionId = playSessionId,
-                positionTicks = positionTicks,
-                isPaused = isPaused,
-                isMuted = false,
-                canSeek = true,
-                playMethod = PlayMethod.DIRECT_PLAY,
-                repeatMode = RepeatMode.REPEAT_NONE,
-                playbackOrder = PlaybackOrder.DEFAULT,
-            )
-        )
-    }
-
-    override suspend fun reportPlaybackStopped(itemId: String, playSessionId: String?, positionTicks: Long?) {
-        api.playStateApi.reportPlaybackStopped(
-            PlaybackStopInfo(
-                itemId = itemId.toUUID(),
-                positionTicks = positionTicks,
-                playSessionId = playSessionId,
-                failed = false,
-            )
-        )
-    }
-
-    override suspend fun markFavoriteItem(itemId: String) {
-        api.userLibraryApi.markFavoriteItem(itemId.toUUID())
-    }
-
-    override suspend fun unmarkFavoriteItem(itemId: String) {
-        api.userLibraryApi.unmarkFavoriteItem(itemId.toUUID())
-    }
-
-    override suspend fun getAudioStreamFactory(itemId: String, bps: Int): FileStreamFactory =
-        { start, _ ->
-            api.audioApi.getAudioStream(
-                itemId.toUUID(),
-                startTimeTicks = start,
-                audioBitRate = bps
-            ).toStream(Stream.Type.AUDIO_STREAM)
-        }
-
-    suspend fun getAudioStreamFactory(doc: VPath, bps: Int): FileStreamFactory =
-        getAudioStreamFactory(doc.id, bps)
-
-    override fun getDownloadStreamFactory(itemId: String): FileStreamFactory {
-        val url = api.libraryApi.getDownloadUrl(itemId.toUUID())
-        val authHeader = AuthorizationHeaderBuilder.buildHeader(
-            clientName = api.clientInfo.name,
-            clientVersion = api.clientInfo.version,
-            deviceId = api.deviceInfo.id,
-            deviceName = api.deviceInfo.name,
-            accessToken = api.accessToken
-        )
-        return { start, end ->
-            val rangeValue = if (end != null) "bytes=$start-$end" else "bytes=$start-"
-            val response = okHttpClient.newCall(
-                Request.Builder()
-                    .url(url)
-                    .header("Accept", HEADER_ACCEPT)
-                    .header("Authorization", authHeader)
-                    .header("Range", rangeValue)
-                    .build()
-            ).execute()
-            val contentLength = response.body?.contentLength() ?: -1
+            cancel.attach(call::cancel)
+            val response = call.execute()
+            val ttfbMs = (System.nanoTime() - started) / 1_000_000
             val contentRange = response.header("Content-Range")
+            val total = contentRange?.substringAfterLast('/')?.toLongOrNull()
+            val range = contentRange?.toRangeHeader()
             logcat(LogPriority.DEBUG) {
-                "DL stream url=$url range=$rangeValue status=${response.code}" +
-                        " contentRange=$contentRange contentLength=$contentLength"
+                "Audio stream range=$rangeValue status=${response.code} ttfb=${ttfbMs}ms contentRange=$contentRange"
             }
-            Stream(
-                inputStream = response.body!!.byteStream(),
-                length = contentLength,
-                type = Stream.Type.FILE,
-                range = contentRange?.toRangeHeader()
-            )
-        }
-    }
-
-    fun getAudioFileStreamFactory(id: VPath): FileStreamFactory =
-        getDownloadStreamFactory(id.id)
-
-    fun downloadWithoutRange(itemId: String): FileStreamFactory {
-        val url = api.libraryApi.getDownloadUrl(itemId.toUUID())
-        val authHeader = AuthorizationHeaderBuilder.buildHeader(
-            clientName = api.clientInfo.name,
-            clientVersion = api.clientInfo.version,
-            deviceId = api.deviceInfo.id,
-            deviceName = api.deviceInfo.name,
-            accessToken = api.accessToken
-        )
-        return { _, _ ->
-            val response = okHttpClient.newCall(
-                Request.Builder()
-                    .url(url)
-                    .header("Accept", HEADER_ACCEPT)
-                    .header("Authorization", authHeader)
-                    .build()
-            ).execute()
-            val contentLength = response.body?.contentLength() ?: -1
-            val contentRange = response.header("Content-Range")
-            logcat(LogPriority.DEBUG) {
-                "DL stream url=$url range=NONE status=${response.code}" +
-                        " contentRange=$contentRange contentLength=$contentLength"
-            }
-            Stream(
-                inputStream = response.body!!.byteStream(),
-                length = contentLength,
-                type = Stream.Type.FILE,
-                range = contentRange?.toRangeHeader()
-            )
-        }
-    }
-
-
-    data class ServerInfo(
-        var url: String = "",
-        var username: String = "",
-        var password: String = ""
-    ) {
-        suspend fun login(
-            ctx: Context
-        ): JellyfinServer {
-            if (url.isBlank())
-                throw IllegalArgumentException("The baseUrl must not leave blank!")
-
-            logcat {
-                "try logging in to server: $this"
-            }
-            val api = createJellyfin(ctx).createApi(baseUrl = url)
-            try {
-                val serverPublicInfo by api.systemApi.getPublicSystemInfo()
-                logcat {
-                    "server info: $serverPublicInfo"
+            when {
+                response.code == 416 && total != null && start >= total -> {
+                    response.close()
+                    Stream(ByteArrayInputStream(byteArrayOf()), null, total)
                 }
-                val authResult by api.userApi.authenticateUserByName(
-                    AuthenticateUserByName(
-                        username = username,
-                        pw = password
-                    )
-                )
-                logcat { "user info: ${authResult.user}" }
-
-                val token = authResult.accessToken!!
-                val userId = authResult.user!!.id.asString()
-                JellyfinTokenStore.save(ctx, userId, token)
-                password = ""
-                return JellyfinServer(
-                    url = url,
-                    serverName = serverPublicInfo.serverName ?: "Unknown Server",
-                    library = mapOf(),
-                    token = "",
-                    username = authResult.user!!.name!!,
-                    uuid = userId
-                )
-            } catch (e: Exception) {
-                logcat(LogPriority.ERROR) {
-                    "unable to login to server $url, error: ${e.stackTraceToString()}"
+                response.code == 206 && range?.first == start -> {
+                    val body = response.body
+                    Stream(body.byteStream(), range, total)
                 }
-                throw IllegalArgumentException("unable to login to server $url", e)
+                response.code == 200 && start == 0L -> {
+                    val body = response.body
+                    val length = body.contentLength()
+                    Stream(body.byteStream(), null, length.takeIf { it >= 0 })
+                }
+                else -> {
+                    response.close()
+                    val message = "Unexpected HTTP ${response.code} for $rangeValue ($contentRange)"
+                    if (response.code in listOf(408, 500, 502, 503, 504)) throw IOException(message)
+                    throw InvalidRangeResponse(message)
+                }
             }
         }
-
-        suspend fun initiateQuickConnect(ctx: Context): QuickConnectResult {
-            if (url.isBlank())
-                throw IllegalArgumentException("The baseUrl must not be blank!")
-            val api = createJellyfin(ctx).createApi(baseUrl = url)
-            val publicInfo by api.systemApi.getPublicSystemInfo()
-            logcat { "server info: $publicInfo" }
-            val result by api.quickConnectApi.initiateQuickConnect()
-            return result
-        }
-
-        suspend fun authenticateQuickConnect(ctx: Context, secret: String): JellyfinServer {
-            if (url.isBlank())
-                throw IllegalArgumentException("The baseUrl must not be blank!")
-            val api = createJellyfin(ctx).createApi(baseUrl = url)
-            val serverPublicInfo by api.systemApi.getPublicSystemInfo()
-            logcat { "server info: $serverPublicInfo" }
-            val authResult by api.userApi.authenticateWithQuickConnect(QuickConnectDto(secret = secret))
-            logcat { "user info: ${authResult.user}" }
-            val token = authResult.accessToken!!
-            val userId = authResult.user!!.id.asString()
-            JellyfinTokenStore.save(ctx, userId, token)
-            return JellyfinServer(
-                url = url,
-                serverName = serverPublicInfo.serverName ?: "Unknown Server",
-                library = mapOf(),
-                token = "",
-                username = authResult.user!!.name!!,
-                uuid = userId
-            )
-        }
-    }
-
-    private fun Response<ByteArray>.toStream(type: Stream.Type): Stream {
-        logcat(LogPriority.DEBUG) {
-            "response status=${this.status}, headers: ${this.headers}"
-        }
-        val length = headers["Content-Length"]?.first()?.toLong() ?: -1L
-        val rangeStr = headers["Content-Range"]?.first()
-        return Stream(ByteArrayInputStream(content), length, type, rangeStr?.toRangeHeader())
     }
 
     private fun String.toRangeHeader(): LongRange? =
-        Regex("""bytes (\d+)-(\d+)/(\d+)""").find(this)?.let {
+        contentRangeRegex.find(this)?.let {
             val (start, end, _) = it.destructured
             return LongRange(start.toLong(), end.toLong())
         }
-}
-
-private fun Long.ticksToLrcTimestamp(): String {
-    val totalMs = this / 10_000
-    val minutes = (totalMs / 60_000).coerceIn(0, 99)
-    val seconds = (totalMs % 60_000) / 1_000
-    val centiseconds = (totalMs % 1_000) / 10
-    return "%02d:%02d.%02d".format(minutes, seconds, centiseconds)
-}
-
-private fun LyricDto.toLrc(): String {
-    val header = metadata?.let { m ->
-        buildString {
-            m.artist?.let { appendLine("[ar:$it]") }
-            m.album?.let { appendLine("[al:$it]") }
-            m.title?.let { appendLine("[ti:$it]") }
-            m.author?.let { appendLine("[au:$it]") }
-            m.by?.let { appendLine("[by:$it]") }
-            m.offset?.let { appendLine("[offset:$it]") }
-        }
-    } ?: ""
-    val body = lyrics.joinToString("\n") { line ->
-        val ts = (line.start ?: 0L).ticksToLrcTimestamp()
-        "[$ts]${line.text}"
-    }
-    return header + body
 }

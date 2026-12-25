@@ -3,6 +3,6 @@ package arne.jellyfindocumentsprovider.data.repository
 import arne.jellyfindocumentsprovider.vfs.ItemRecord
 
 interface ItemRecordRepository {
-    fun findByDocumentId(documentId: String): ItemRecord?
-    fun put(vararg records: ItemRecord)
+    fun findByDocumentIds(ids: List<String>): List<ItemRecord>
+    fun put(records: Collection<ItemRecord>)
 }
