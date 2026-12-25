@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">JellyfinDocumentsProvider</string>
-    <string name="title_activity_server_wizard">ServerWizard</string>
+    <string name="title_activity_server_wizard">Add Server</string>
 </resources>
