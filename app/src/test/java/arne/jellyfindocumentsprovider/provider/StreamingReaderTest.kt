@@ -1,6 +1,7 @@
 package arne.jellyfindocumentsprovider.provider
 
 import arne.jellyfindocumentsprovider.vfs.CacheInfo
+import arne.jellyfindocumentsprovider.vfs.CancelSignal
 import arne.jellyfindocumentsprovider.vfs.JellyfinApi.Stream
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -411,5 +412,45 @@ class StreamingReaderTest {
             assertTrue(cancelled.get())
             assertEquals(256L * kb, file.length())
         }
+    }
+
+    @Test
+    fun scanMarksMetadataOnlyUntilPlaybackWritesAudioPayload() {
+        val flacHeader = ByteArray(128 * 1024)
+        "fLaC".toByteArray().copyInto(flacHeader, 0)
+        flacHeader[4] = 0x80.toByte() // single metadata block
+        val metaLen = 64 * 1024
+        flacHeader[5] = ((metaLen ushr 16) and 0xFF).toByte()
+        flacHeader[6] = ((metaLen ushr 8) and 0xFF).toByte()
+        flacHeader[7] = (metaLen and 0xFF).toByte()
+
+        var saved = cache
+        val factory: (Long, Long, CancelSignal) -> Stream = { start, end, _ ->
+            val range = start..minOf(end, fileSize - 1)
+            val bytes = ByteArray(range.count()) { i ->
+                val pos = start + i
+                if (pos < flacHeader.size) flacHeader[pos.toInt()] else 0x55
+            }
+            Stream(ByteArrayInputStream(bytes), range, fileSize)
+        }
+
+        // Metadata scan reads header and tail only.
+        StreamingReader(saved, fileSize, "Track.flac", factory, "scan", persist = { saved = it }).use {
+            val cursor = it.Cursor()
+            val buf = ByteArray(64 * 1024)
+            assertEquals(buf.size, cursor.read(0, buf.size, buf))
+            assertEquals(4096, cursor.read(fileSize - 4096, 4096, buf))
+        }
+        assertTrue(saved.metadataOnly)
+
+        // Sequential playback writes audio payload and transitions back to audio cache.
+        StreamingReader(saved, fileSize, "Track.flac", factory, "play", persist = { saved = it }).use {
+            val cursor = it.Cursor()
+            val buf = ByteArray(128 * 1024)
+            repeat(12) { i ->
+                assertEquals(buf.size, cursor.read(i.toLong() * buf.size, buf.size, buf))
+            }
+        }
+        assertFalse(saved.metadataOnly)
     }
 }

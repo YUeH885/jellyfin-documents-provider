@@ -12,4 +12,6 @@ data class CacheInfo(
     val localPath: String,
     @Convert(converter = CacheChunksConverter::class, dbType = String::class)
     val chunks: CacheChunks = CacheChunks(),
+    val lastModified: Long = 0,
+    val metadataOnly: Boolean = false,
 )

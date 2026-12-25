@@ -5,7 +5,7 @@
   "entities": [
     {
       "id": "1:2111051786118576830",
-      "lastPropertyId": "4:775100084712635038",
+      "lastPropertyId": "6:5204228943565798315",
       "name": "CacheInfo",
       "properties": [
         {
@@ -30,6 +30,16 @@
           "id": "4:775100084712635038",
           "name": "chunks",
           "type": 9
+        },
+        {
+          "id": "5:8542146198771900970",
+          "name": "lastModified",
+          "type": 6
+        },
+        {
+          "id": "6:5204228943565798315",
+          "name": "metadataOnly",
+          "type": 1
         }
       ],
       "relations": []

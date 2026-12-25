@@ -30,4 +30,14 @@ class CacheChunksTest {
         assertTrue(converter.convertToEntityProperty("").isEmpty())
         assertEquals("", converter.convertToDatabaseValue(CacheChunks()))
     }
+
+    @Test
+    fun intersectAndTotalBytesClipToRetainedRanges() {
+        val cached = CacheChunks(mutableListOf(0L..999L, 5000L..5999L))
+        assertEquals(2000L, cached.totalBytes())
+        val clipped = cached.intersect(listOf(0L..399L, 5500L..7000L, 8000L..9000L))
+        assertEquals(listOf(0L..399L, 5500L..5999L), clipped.toList())
+        assertEquals(900L, clipped.totalBytes())
+        assertTrue(cached.intersect(listOf(2000L..3000L)).isEmpty())
+    }
 }

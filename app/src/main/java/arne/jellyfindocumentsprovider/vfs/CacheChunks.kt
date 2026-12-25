@@ -55,6 +55,27 @@ class CacheChunks(
 
     @Synchronized
     fun snapshot(): CacheChunks = CacheChunks(innerList.toMutableList())
+
+    @Synchronized
+    fun totalBytes(): Long = innerList.sumOf { it.last - it.first + 1L }
+
+    @Synchronized
+    fun intersect(keep: List<LongRange>): CacheChunks {
+        if (innerList.isEmpty() || keep.isEmpty()) return CacheChunks()
+        val normalized = CacheChunks(keep.toMutableList())
+        val result = mutableListOf<LongRange>()
+        var i = 0
+        var j = 0
+        while (i < innerList.size && j < normalized.size) {
+            val a = innerList[i]
+            val b = normalized[j]
+            val start = maxOf(a.first, b.first)
+            val end = minOf(a.last, b.last)
+            if (start <= end) result.add(start..end)
+            if (a.last < b.last) i++ else j++
+        }
+        return CacheChunks(result)
+    }
 }
 
 class CacheChunksConverter : PropertyConverter<CacheChunks, String> {

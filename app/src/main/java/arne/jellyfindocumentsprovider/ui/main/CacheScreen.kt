@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
@@ -47,6 +48,8 @@ import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import logcat.logcat
 
+private enum class ClearAction { AUDIO, ALL }
+
 @Composable
 fun CacheScreen() {
     val context = LocalContext.current
@@ -54,17 +57,21 @@ fun CacheScreen() {
     var stats by remember { mutableStateOf<AudioCacheStats?>(null) }
     var busy by remember { mutableStateOf(false) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
-    var showClearDialog by remember { mutableStateOf(false) }
+    var confirmAction by remember { mutableStateOf<ClearAction?>(null) }
 
-    fun refresh(clear: Boolean = false) {
-        if (!clear && busy) return
+    fun refresh(action: ClearAction? = null) {
+        if (action == null && busy) return
         val previous = activeJob
         busy = true
         activeJob = scope.launch {
             try {
-                if (clear) previous?.join()
+                if (action != null) previous?.join()
                 stats = withContext(Dispatchers.IO) {
-                    if (clear) StreamingCache.clear(context)
+                    when (action) {
+                        ClearAction.AUDIO -> StreamingCache.clearAudio(context)
+                        ClearAction.ALL -> StreamingCache.clearAll(context)
+                        null -> Unit
+                    }
                     StreamingCache.stats(context)
                 }
             } catch (e: CancellationException) {
@@ -83,6 +90,9 @@ fun CacheScreen() {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
     }
+
+    val audioTracks = audio.complete + audio.partial
+    val totalTracks = audioTracks + audio.metadataTracks
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -110,25 +120,59 @@ fun CacheScreen() {
                 TrackCount("Partial tracks", audio.partial)
             }
         }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Outlined.Album, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Text("Metadata & artwork", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(audio.metadataBytes.readable, style = MaterialTheme.typography.headlineLarge)
+                Text(
+                    "Not auto-cleared. Kept for fast rescans and cover art.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(16.dp))
+                TrackCount("Tracks", audio.metadataTracks)
+            }
+        }
+
         OutlinedButton(
             modifier = Modifier.fillMaxWidth(),
-            onClick = { showClearDialog = true },
-            enabled = !busy && audio.partial + audio.complete > 0
-        ) { Text("Clear cache") }
+            onClick = { confirmAction = ClearAction.AUDIO },
+            enabled = !busy && audioTracks > 0
+        ) { Text("Clear audio cache") }
+
+        OutlinedButton(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { confirmAction = ClearAction.ALL },
+            enabled = !busy && totalTracks > 0
+        ) { Text("Clear all cache") }
     }
 
-    if (showClearDialog) {
+    confirmAction?.let { action ->
         AlertDialog(
-            onDismissRequest = { showClearDialog = false },
-            title = { Text("Clear cache?") },
-            text = { Text("All cached audio except tracks in use will be removed. Your music library will stay intact.") },
+            onDismissRequest = { confirmAction = null },
+            title = {
+                Text(if (action == ClearAction.AUDIO) "Clear audio cache?" else "Clear all cache?")
+            },
+            text = {
+                Text(
+                    if (action == ClearAction.AUDIO) {
+                        "Cached audio playback data except tracks in use will be removed. Embedded tags and cover art will be kept."
+                    } else {
+                        "All cached audio, embedded tags, and cover art except tracks in use will be removed. Your music library index will stay intact."
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
-                    showClearDialog = false
-                    refresh(clear = true)
+                    confirmAction = null
+                    refresh(action)
                 }) { Text("Clear", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { showClearDialog = false }) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { confirmAction = null }) { Text("Cancel") } }
         )
     }
 }

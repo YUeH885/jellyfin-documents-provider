@@ -23,7 +23,7 @@ class Application : Application() {
         LogcatLogger.install()
         LogcatLogger.loggers += InMemoryLogBuffer
         AppDependencies.init(this)
-        RandomAccessBucket.init(cacheDir.toPath())
+        RandomAccessBucket.init(StreamingCache.cacheDir(this).toPath())
     }
 
     internal fun initializeIfNeeded() = dependencies

@@ -1,6 +1,7 @@
 package arne.jellyfindocumentsprovider.vfs
 
 import java.io.Closeable
+import java.io.EOFException
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -68,6 +69,52 @@ internal class CacheFile(file: File, initialChunks: CacheChunks) : Closeable {
             handle.close()
         } finally {
             lock.unlock()
+        }
+    }
+
+    companion object {
+        internal const val TRIM_TMP_SUFFIX = ".trim.tmp"
+        private const val COPY_BUFFER_SIZE = 64 * 1024
+
+        // Writing only retained ranges to a new file lets ext4/f2fs leave skipped audio unallocated.
+        fun writeRetainedCopy(source: File, keep: CacheChunks): File {
+            val tmp = File(source.parentFile, "${source.name}$TRIM_TMP_SUFFIX")
+            if (tmp.exists()) tmp.delete()
+            try {
+                val scratch = ByteArray(COPY_BUFFER_SIZE)
+                RandomAccessFile(source, "r").use { src ->
+                    RandomAccessFile(tmp, "rw").use { dst ->
+                        val srcChannel = src.channel
+                        val dstChannel = dst.channel
+                        for (range in keep) {
+                            var offset = range.first
+                            var remaining = range.last - range.first + 1L
+                            while (remaining > 0L) {
+                                val count = minOf(remaining, scratch.size.toLong()).toInt()
+                                val readBuf = ByteBuffer.wrap(scratch, 0, count)
+                                var readPos = offset
+                                while (readBuf.hasRemaining()) {
+                                    val n = srcChannel.read(readBuf, readPos)
+                                    if (n <= 0) throw EOFException("Unexpected EOF at $readPos")
+                                    readPos += n
+                                }
+                                val writeBuf = ByteBuffer.wrap(scratch, 0, count)
+                                var writePos = offset
+                                while (writeBuf.hasRemaining()) {
+                                    writePos += dstChannel.write(writeBuf, writePos)
+                                }
+                                offset += count
+                                remaining -= count
+                            }
+                        }
+                        dstChannel.force(false)
+                    }
+                }
+                return tmp
+            } catch (e: Throwable) {
+                tmp.delete()
+                throw e
+            }
         }
     }
 }

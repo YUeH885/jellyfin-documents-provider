@@ -2,7 +2,10 @@ package arne.jellyfindocumentsprovider.provider
 
 import arne.jellyfindocumentsprovider.common.readable
 import arne.jellyfindocumentsprovider.data.AppDependencies
+import arne.jellyfindocumentsprovider.vfs.AudioMetadataRanges
 import arne.jellyfindocumentsprovider.vfs.CacheChunks
+import arne.jellyfindocumentsprovider.vfs.CacheFile
+import arne.jellyfindocumentsprovider.vfs.CacheInfo
 import arne.jellyfindocumentsprovider.vfs.FileStreamFactory
 import arne.jellyfindocumentsprovider.vfs.ItemRecord
 import arne.jellyfindocumentsprovider.vfs.VirtualFile
@@ -42,10 +45,53 @@ object RandomAccessBucket {
     internal fun openKeys() = readers.keys.toSet()
 
     @Synchronized
-    internal fun evict(entry: CacheEntry, file: File): Boolean {
+    internal fun evict(
+        entry: CacheEntry,
+        file: File,
+        deleteInfo: (Long) -> Unit = { AppDependencies.repos.cacheInfo.delete(it) },
+    ): Boolean {
         if (entry.key in readers || file.lastModified() != entry.accessed) return false
         if (!file.delete()) return false
-        AppDependencies.repos.cacheInfo.delete(entry.id)
+        deleteInfo(entry.id)
+        return true
+    }
+
+    // Reclaims audio payload while preserving container metadata and embedded cover art.
+    @Synchronized
+    internal fun trimAudio(
+        entry: CacheEntry,
+        info: CacheInfo,
+        file: File,
+        fileLength: Long,
+        persistInfo: (CacheInfo) -> Unit = { AppDependencies.repos.cacheInfo.put(it) },
+        deleteInfo: (Long) -> Unit = { AppDependencies.repos.cacheInfo.delete(it) },
+    ): Boolean {
+        if (entry.key in readers || file.lastModified() != entry.accessed) return false
+        val retained = AudioMetadataRanges.retainableChunks(file, fileLength, info.chunks)
+        if (retained.isEmpty()) {
+            if (!file.delete()) return false
+            deleteInfo(entry.id)
+            return true
+        }
+        val extraBytes = info.chunks.totalBytes() - retained.totalBytes()
+        if (extraBytes <= AudioMetadataRanges.METADATA_OVERHEAD_TOLERANCE) {
+            persistInfo(info.copy(metadataOnly = true))
+            return true
+        }
+        val tmp = try {
+            CacheFile.writeRetainedCopy(file, retained)
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN) { "Failed to retain metadata for ${entry.key}: ${e.message}" }
+            return false
+        }
+        tmp.setLastModified(entry.accessed)
+        val updated = info.copy(chunks = retained, metadataOnly = true)
+        persistInfo(updated)
+        if (!tmp.renameTo(file)) {
+            tmp.delete()
+            persistInfo(info)
+            return false
+        }
         return true
     }
 
@@ -71,10 +117,26 @@ object RandomAccessBucket {
         val path = tempFileRoot.resolve(vf.documentId).toString()
         val repos = AppDependencies.repos
         val stored = repos.cacheInfo.getOrCreate(vf.documentId, path)
-        // Android may have reclaimed the file while its ranges are still indexed.
-        val info = if (stored.chunks.isNotEmpty() && !File(stored.localPath).exists()) {
-            stored.copy(localPath = path, chunks = CacheChunks()).also(repos.cacheInfo::put)
-        } else stored
+        val staleVersion = stored.lastModified != 0L && item.lastModified != 0L && stored.lastModified != item.lastModified
+        val staleSize = item.size > 0L && stored.chunks.lastOrNull()?.let { it.last >= item.size } == true
+        val wrongPath = stored.localPath != path
+        val missingFile = stored.chunks.isNotEmpty() && !File(path).exists()
+        val info = when {
+            staleVersion || staleSize || wrongPath || missingFile -> {
+                if (wrongPath) File(stored.localPath).delete()
+                File(path).delete()
+                stored.copy(
+                    localPath = path,
+                    chunks = CacheChunks(),
+                    lastModified = item.lastModified,
+                    metadataOnly = false,
+                ).also(repos.cacheInfo::put)
+            }
+            stored.lastModified == 0L && item.lastModified != 0L -> {
+                stored.copy(lastModified = item.lastModified).also(repos.cacheInfo::put)
+            }
+            else -> stored
+        }
         logcat("Network", LogPriority.INFO) { "Start streaming ${item.name} (${item.size.readable})" }
         return StreamingReader(
             info, item.size, item.name, factory, traceId,

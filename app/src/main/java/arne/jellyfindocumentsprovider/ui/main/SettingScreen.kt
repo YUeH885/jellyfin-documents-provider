@@ -62,7 +62,7 @@ fun SettingScreen() {
         Spacer(Modifier.height(16.dp))
         Text("Streaming cache", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Remove the least recently used audio first. Files in use are kept.",
+            "Remove the least recently used audio first. Files in use, tags, and cover art are kept.",
             style = MaterialTheme.typography.bodySmall
         )
         Spacer(Modifier.height(8.dp))

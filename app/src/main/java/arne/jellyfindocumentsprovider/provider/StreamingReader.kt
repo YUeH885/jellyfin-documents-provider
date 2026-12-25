@@ -1,6 +1,7 @@
 package arne.jellyfindocumentsprovider.provider
 
 import arne.jellyfindocumentsprovider.common.StatusEventManager
+import arne.jellyfindocumentsprovider.vfs.AudioMetadataRanges
 import arne.jellyfindocumentsprovider.vfs.CacheChunks
 import arne.jellyfindocumentsprovider.vfs.CacheFile
 import arne.jellyfindocumentsprovider.vfs.CacheInfo
@@ -24,7 +25,7 @@ import logcat.LogPriority
 import logcat.logcat
 
 class StreamingReader(
-    private val cacheInfo: CacheInfo,
+    private var cacheInfo: CacheInfo,
     initialLength: Long,
     private val name: String,
     private val fileStreamFactory: FileStreamFactory,
@@ -345,8 +346,11 @@ class StreamingReader(
             cacheChanged = false
             cache.snapshotChunks()
         }
+        val metadataOnly = allowWhenClosed && AudioMetadataRanges.isMetadataOnly(file, length, chunks)
+        val updated = cacheInfo.copy(chunks = chunks, metadataOnly = metadataOnly)
         try {
-            persist(cacheInfo.copy(chunks = chunks))
+            persist(updated)
+            cacheInfo = updated
         } catch (e: Throwable) {
             synchronized(cache) { cacheChanged = true }
             throw e
