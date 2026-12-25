@@ -1,16 +1,23 @@
 package arne.jellyfindocumentsprovider.ui.serverWizard
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Visibility
@@ -29,27 +36,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.launch
 
 @Composable
 fun ServerInfoScreen(
-    viewModel: ServerWizardViewModel = viewModel(),
+    viewModel: ServerWizardViewModel,
     next: () -> Unit,
 ) {
-    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
     var passwordVisible by remember { mutableStateOf(false) }
 
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -59,26 +62,22 @@ fun ServerInfoScreen(
     val quickConnectCode by viewModel.quickConnectCode.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
 
-    LaunchedEffect(url, username, password) {
-        viewModel.markServerInvalid()
-    }
-
-    var hasAutoNavigated by remember { mutableStateOf(false) }
     LaunchedEffect(state) {
-        if (state == ServerWizardViewModel.State.QUICK_CONNECT_DONE && !hasAutoNavigated) {
-            hasAutoNavigated = true
-            next()
-        }
+        if (state == ServerWizardViewModel.State.QUICK_CONNECT_DONE) next()
     }
 
-    Column {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+    ) {
         if (state == ServerWizardViewModel.State.WAITING_QUICK_CONNECT) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Spacer(modifier = Modifier.height(32.dp))
-                val clipboardManager = LocalClipboardManager.current
                 Row(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -89,7 +88,8 @@ fun ServerInfoScreen(
                         modifier = Modifier.padding(vertical = 16.dp)
                     )
                     IconButton(onClick = {
-                        clipboardManager.setText(AnnotatedString(quickConnectCode))
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Quick Connect", quickConnectCode))
                     }) {
                         Icon(
                             imageVector = Icons.Filled.ContentCopy,
@@ -101,7 +101,7 @@ fun ServerInfoScreen(
                     text = "Enter this code on your Jellyfin server",
                     style = MaterialTheme.typography.bodyLarge
                 )
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.height(48.dp))
                 CircularProgressIndicator(modifier = Modifier.size(24.dp))
                 Spacer(modifier = Modifier.height(16.dp))
                 TextButton(onClick = { viewModel.cancelQuickConnect() }) {
@@ -111,25 +111,28 @@ fun ServerInfoScreen(
         } else {
             OutlinedTextField(
                 value = url,
-                onValueChange = { viewModel.url.value = it },
+                onValueChange = viewModel::onUrlChange,
+                enabled = state != ServerWizardViewModel.State.VALIDATING_SERVER,
+                singleLine = true,
                 label = { Text("Server URL") },
-                placeholder = { Text("Server URL") },
                 modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
             )
             OutlinedTextField(
                 value = username,
-                onValueChange = { viewModel.username.value = it },
+                onValueChange = viewModel::onUsernameChange,
+                enabled = state != ServerWizardViewModel.State.VALIDATING_SERVER,
+                singleLine = true,
                 label = { Text("Username") },
-                placeholder = { Text("Username or leave blank to use token") },
                 modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text)
             )
             OutlinedTextField(
                 value = password,
-                onValueChange = { viewModel.password.value = it },
+                onValueChange = viewModel::onPasswordChange,
+                enabled = state != ServerWizardViewModel.State.VALIDATING_SERVER,
+                singleLine = true,
                 label = { Text("Password") },
-                placeholder = { Text("Password or token") },
                 modifier = Modifier.fillMaxWidth(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
@@ -146,7 +149,7 @@ fun ServerInfoScreen(
 
         if (state != ServerWizardViewModel.State.WAITING_QUICK_CONNECT && state != ServerWizardViewModel.State.QUICK_CONNECT_DONE) {
             val isLoading = state == ServerWizardViewModel.State.VALIDATING_SERVER
-            val isReady = state.ordinal >= ServerWizardViewModel.State.VALID_SERVER.ordinal
+            val isReady = state == ServerWizardViewModel.State.VALID_SERVER
 
             if (isReady) {
                 Button(
@@ -164,10 +167,8 @@ fun ServerInfoScreen(
                 ) {
                     Button(
                         modifier = Modifier.weight(1f),
-                        enabled = !isLoading,
-                        onClick = {
-                            coroutineScope.launch { viewModel.testServer() }
-                        }
+                        enabled = !isLoading && url.isNotBlank() && username.isNotBlank(),
+                        onClick = { viewModel.testServer() }
                     ) {
                         Box(modifier = Modifier.animateContentSize()) {
                             if (isLoading) {
@@ -184,10 +185,8 @@ fun ServerInfoScreen(
                     }
                     OutlinedButton(
                         modifier = Modifier.weight(1f),
-                        enabled = url.isNotBlank(),
-                        onClick = {
-                            coroutineScope.launch { viewModel.initiateQuickConnect() }
-                        }
+                        enabled = !isLoading && url.isNotBlank(),
+                        onClick = { viewModel.initiateQuickConnect() }
                     ) { Text("Quick Connect") }
                 }
             }

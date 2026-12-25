@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
@@ -24,7 +23,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -32,9 +30,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import arne.jellyfindocumentsprovider.common.EventCategory
 import arne.jellyfindocumentsprovider.common.StatusEvent
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val eventTimeFormat = DateTimeFormatter.ofPattern("HH:mm:ss")
 
 @Composable
 fun StatusChips(
@@ -54,7 +54,6 @@ fun StatusChips(
                 count = categoryEvents.size,
                 icon = when (category) {
                     EventCategory.SYNC -> Icons.Filled.Sync
-                    EventCategory.METADATA -> Icons.Filled.CloudDownload
                     EventCategory.NETWORK -> Icons.Filled.Download
                 },
                 onClick = { onCategoryClick(category) },
@@ -64,7 +63,7 @@ fun StatusChips(
 }
 
 @Composable
-fun StatusChip(
+private fun StatusChip(
     category: EventCategory,
     count: Int,
     icon: ImageVector,
@@ -72,7 +71,6 @@ fun StatusChip(
 ) {
     val label = when (category) {
         EventCategory.SYNC -> "Sync"
-        EventCategory.METADATA -> "Meta"
         EventCategory.NETWORK -> "Net"
     }
 
@@ -102,12 +100,10 @@ fun StatusDetailDialog(
 ) {
     val title = when (category) {
         EventCategory.SYNC -> "Sync Events"
-        EventCategory.METADATA -> "Metadata Events"
         EventCategory.NETWORK -> "Network Events"
     }
     val icon = when (category) {
         EventCategory.SYNC -> Icons.Filled.Sync
-        EventCategory.METADATA -> Icons.Filled.CloudDownload
         EventCategory.NETWORK -> Icons.Filled.Download
     }
 
@@ -125,7 +121,7 @@ fun StatusDetailDialog(
                 Text("No active events")
             } else {
                 LazyColumn {
-                    items(events) { event ->
+                    items(events, key = { "${it.category}:${it.id}" }) { event ->
                         EventDetailRow(event)
                     }
                 }
@@ -139,7 +135,9 @@ fun StatusDetailDialog(
 
 @Composable
 private fun EventDetailRow(event: StatusEvent) {
-    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val formattedTime = eventTimeFormat.format(
+        Instant.ofEpochMilli(event.startTime).atZone(ZoneId.systemDefault())
+    )
 
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Row(
@@ -153,7 +151,7 @@ private fun EventDetailRow(event: StatusEvent) {
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = timeFormat.format(Date(event.startTime)),
+                text = formattedTime,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

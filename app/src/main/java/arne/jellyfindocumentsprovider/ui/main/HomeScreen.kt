@@ -1,25 +1,29 @@
 package arne.jellyfindocumentsprovider.ui.main
 
-import androidx.compose.foundation.layout.Arrangement
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,54 +31,43 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.work.WorkManager
-import arne.jellyfindocumentsprovider.common.useNav
-import arne.jellyfindocumentsprovider.ui.components.LinearProgressIndicator
 import arne.jellyfindocumentsprovider.ui.components.ServerItem
 import arne.jellyfindocumentsprovider.ui.components.ServerListEntryInfo
 
 @Composable
 fun HomeScreen(
+    syncing: Boolean,
+    onServerClick: (Long) -> Unit,
     vm: AppViewModel = viewModel()
 ) {
-    val nav = useNav()
     val lifecycleOwner = LocalLifecycleOwner.current
-    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
-    var showDeleteConfirm by remember { mutableStateOf<ServerListEntryInfo?>(null) }
-    val servers by vm.servers.collectAsState()
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val needsLocalAccess = remember(lifecycleState) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+    }
+    var pendingDelete by remember { mutableStateOf<ServerListEntryInfo?>(null) }
+    val servers by vm.servers.collectAsStateWithLifecycle()
 
-    LaunchedEffect(lifecycleState) {
-        when (lifecycleState) {
-            Lifecycle.State.RESUMED -> {
-                vm.updateServerList()
-            }
-
-            else -> {}
-        }
+    LaunchedEffect(lifecycleState, syncing) {
+        if (lifecycleState == Lifecycle.State.RESUMED) vm.updateServerList()
     }
 
-    Column(
-        modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(0.dp)
-    ) {
-        servers.map { s ->
-            ServerItem(
-                info = s,
-                delete = {
-                    showDeleteConfirm = s
-                },
-                onClick = {
-                    nav {
-                        navigate("server-setting/${s.db}")
-                    }
-                },
-            )
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (needsLocalAccess) {
+            TextButton(onClick = {
+                val uri = Uri.fromParts("package", context.packageName, null)
+                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri))
+            }) {
+                Text("Allow Nearby devices in app settings to use local Jellyfin servers")
+            }
         }
         if (servers.isEmpty()) {
             Column(
@@ -82,7 +75,7 @@ fun HomeScreen(
                     .fillMaxSize()
                     .padding(32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
             ) {
                 Icon(
                     Icons.Outlined.CloudOff,
@@ -103,30 +96,47 @@ fun HomeScreen(
                     textAlign = TextAlign.Center,
                 )
             }
+        } else {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(servers, key = { it.id }) { server ->
+                    ServerItem(
+                        info = server,
+                        delete = { pendingDelete = server },
+                        onClick = { onServerClick(server.id) },
+                    )
+                }
+            }
         }
     }
 
-    if (showDeleteConfirm != null) AlertDialog(onDismissRequest = { showDeleteConfirm = null },
-        confirmButton = {
-            TextButton(onClick = {
-                vm.deleteServer(showDeleteConfirm!!)
-                showDeleteConfirm = null
-            }, colors = ButtonDefaults.textButtonColors(
-                contentColor = MaterialTheme.colorScheme.error,
-            )) {
-                Text("Delete")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { showDeleteConfirm = null }) {
-                Text("Cancel")
-            }
-        },
-        text = {
-            Column {
-                Text("Delete server?", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text(showDeleteConfirm!!.name)
-                Text(showDeleteConfirm!!.url)
-            }
-        })
+    pendingDelete?.let { server ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete server?") },
+            text = {
+                Column {
+                    Text(server.name)
+                    Text(server.url, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.deleteServer(context, server)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 }

@@ -1,16 +1,17 @@
 package arne.jellyfindocumentsprovider.ui.serverWizard
 
 import android.app.Application
-import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import arne.jellyfindocumentsprovider.ServerWizardActivity
-import arne.jellyfindocumentsprovider.ui.serverWizard.ServerWizardViewModel.Library.Companion.toLibrary
-import arne.jellyfindocumentsprovider.vfs.JellyfinAccessor
-import arne.jellyfindocumentsprovider.vfs.JellyfinAccessor.ServerInfo
-import arne.jellyfindocumentsprovider.vfs.JellyfinServer
-import arne.jellyfindocumentsprovider.data.AppDependencies
-import arne.jellyfindocumentsprovider.vfs.asString
+import arne.jellyfindocumentsprovider.vfs.AuthenticatedServer
+import arne.jellyfindocumentsprovider.vfs.JellyfinLogin
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -24,170 +25,124 @@ import org.jellyfin.sdk.api.client.exception.InvalidContentException
 import org.jellyfin.sdk.api.client.exception.InvalidStatusException
 import org.jellyfin.sdk.api.client.exception.SecureConnectionException
 import org.jellyfin.sdk.api.client.exception.TimeoutException
-import org.jellyfin.sdk.api.client.extensions.quickConnectApi
-import org.jellyfin.sdk.model.api.BaseItemDto
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 
 class ServerWizardViewModel(application: Application) : AndroidViewModel(application) {
-    val url = MutableStateFlow("")
-    val username = MutableStateFlow("")
-    val password = MutableStateFlow("")
+    private val _url = MutableStateFlow("")
+    val url: StateFlow<String> get() = _url
 
-    val quickConnectCode = MutableStateFlow("")
-    val statusMessage = MutableStateFlow("")
+    private val _username = MutableStateFlow("")
+    val username: StateFlow<String> get() = _username
 
-    private var quickConnectSecret = ""
-    private var pollingJob: Job? = null
+    private val _password = MutableStateFlow("")
+    val password: StateFlow<String> get() = _password
+
+    private val _quickConnectCode = MutableStateFlow("")
+    val quickConnectCode: StateFlow<String> get() = _quickConnectCode
+
+    private val _statusMessage = MutableStateFlow("")
+    val statusMessage: StateFlow<String> get() = _statusMessage
+
+    private var authJob: Job? = null
 
     private val _state = MutableStateFlow(State.INVALID_SERVER)
     val state: StateFlow<State>
         get() = _state
 
-    private val _libraries = MutableStateFlow<MutableList<Library>>(mutableListOf())
-    val libraries: StateFlow<List<Library>>
-        get() = _libraries
+    internal var selectedAccount by mutableStateOf<AuthenticatedServer?>(null)
+        private set
 
-    fun toggleLibraryChecked(id: String) {
-        _libraries.value = _libraries.value.map {
-            if (it.id == id) {
-                it.copy(checked = !it.checked)
-            } else {
-                it
-            }
-        }.toMutableList()
+    private var authenticated: AuthenticatedServer? = null
+
+    fun onUrlChange(value: String) {
+        _url.value = value
+        markServerInvalid()
     }
 
-    private var server: JellyfinServer? = null
+    fun onUsernameChange(value: String) {
+        _username.value = value
+        markServerInvalid()
+    }
+
+    fun onPasswordChange(value: String) {
+        _password.value = value
+        markServerInvalid()
+    }
+
+    fun selectLibraries() {
+        selectedAccount = checkNotNull(authenticated)
+    }
+
+    fun backToLogin() {
+        selectedAccount = null
+        markServerInvalid()
+    }
 
     fun markServerInvalid() {
-        _state.value = State.INVALID_SERVER
-        statusMessage.value = ""
-        cancelPolling()
+        authenticated = null
+        cancelAuth()
     }
 
-    suspend fun initiateQuickConnect() {
-        cancelPolling()
-        statusMessage.value = ""
-        _state.value = State.WAITING_QUICK_CONNECT
-        withContext(Dispatchers.IO) {
+    fun initiateQuickConnect() {
+        cancelAuth()
+        val targetUrl = _url.value.trim()
+        _state.value = State.VALIDATING_SERVER
+        authJob = viewModelScope.launch {
             try {
-                val result = ServerInfo(url.value).initiateQuickConnect(getApplication())
-                quickConnectCode.value = result.code
-                quickConnectSecret = result.secret
-                startPolling()
-            } catch (e: Exception) {
-                logcat(LogPriority.ERROR) {
-                    "Quick Connect initiation failed: ${e.stackTraceToString()}"
+                val (login, result) = withContext(Dispatchers.IO) {
+                    val client = JellyfinLogin(getApplication(), targetUrl)
+                    client to client.startQuickConnect()
                 }
-                statusMessage.value = "Quick Connect failed: ${e.toUserMessage()}"
-                _state.value = State.INVALID_SERVER
-            }
-        }
-    }
-
-    fun cancelQuickConnect() {
-        cancelPolling()
-        quickConnectCode.value = ""
-        quickConnectSecret = ""
-        statusMessage.value = ""
-        _state.value = State.INVALID_SERVER
-    }
-
-    private fun cancelPolling() {
-        pollingJob?.cancel()
-        pollingJob = null
-    }
-
-    private fun startPolling() {
-        pollingJob?.cancel()
-        pollingJob = viewModelScope.launch {
-            try {
-                val api = JellyfinAccessor.createJellyfin(getApplication()).createApi(baseUrl = url.value)
+                _quickConnectCode.value = result.code
+                _state.value = State.WAITING_QUICK_CONNECT
                 while (true) {
                     delay(2000)
-                    val stateResult by api.quickConnectApi.getQuickConnectState(quickConnectSecret)
-                    if (stateResult.authenticated) {
-                        val jellyfinServer = ServerInfo(url.value)
-                            .authenticateQuickConnect(getApplication(), quickConnectSecret)
-                        server = jellyfinServer
-                        statusMessage.value = ""
-                        _state.value = State.QUICK_CONNECT_DONE
-                        return@launch
-                    }
+                    val account = withContext(Dispatchers.IO) { login.checkQuickConnect(result.secret) } ?: continue
+                    authenticated = account
+                    _state.value = State.QUICK_CONNECT_DONE
+                    return@launch
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR) {
-                    "Quick Connect polling error: ${e.stackTraceToString()}"
-                }
-                statusMessage.value = "Quick Connect failed: ${e.toUserMessage()}"
+                logcat(LogPriority.WARN) { "Quick Connect failed: ${e.javaClass.simpleName}: ${e.message}" }
+                _statusMessage.value = "Quick Connect failed: ${e.toUserMessage()}"
                 _state.value = State.INVALID_SERVER
             }
         }
     }
 
-    suspend fun testServer() {
-        if (username.value.isBlank() && password.value.isBlank()) {
-            statusMessage.value = "Username or password required"
+    fun cancelQuickConnect() = cancelAuth()
+
+    private fun cancelAuth() {
+        authJob?.cancel()
+        authJob = null
+        _quickConnectCode.value = ""
+        _statusMessage.value = ""
+        _state.value = State.INVALID_SERVER
+    }
+
+    fun testServer() {
+        val targetUrl = _url.value.trim()
+        val targetUser = _username.value.trim()
+        val targetPassword = _password.value
+        if (targetUser.isBlank()) {
+            _statusMessage.value = "Username required"
             return
         }
-        statusMessage.value = ""
+        cancelAuth()
         _state.value = State.VALIDATING_SERVER
-        withContext(Dispatchers.IO) {
+        authJob = viewModelScope.launch {
             try {
-                server =
-                    ServerInfo(url.value, username.value, password.value)
-                        .login(getApplication())
-                _state.value = State.VALID_SERVER
-            } catch (e: Exception) {
-                statusMessage.value = "Connection failed: ${e.toUserMessage()}"
-                _state.value = State.INVALID_SERVER
-            }
-        }
-    }
-
-    suspend fun loadLibraries() {
-        _state.value = State.LOADING_LIBRARY
-        withContext(Dispatchers.IO) {
-            try {
-                val libraries = server!!.asAccessor(getApplication()).libraries()
-                _libraries.value = (libraries?.map {
-                    it.toLibrary()
-                } ?: emptyList()).toMutableList()
-                _state.value =
-                    (if (_libraries.value.isEmpty()) State.EMPTY_LIBRARY else State.LOADED_LIBRARY)
-            } catch (e: Exception) {
-                logcat(LogPriority.ERROR) {
-                    "Error loading libraries: ${e.stackTraceToString()}"
+                authenticated = withContext(Dispatchers.IO) {
+                    JellyfinLogin(getApplication(), targetUrl).signIn(targetUser, targetPassword)
                 }
-                _state.value = State.INVALID_LIBRARY
-            }
-        }
-    }
-
-    fun save(libraries: List<Library>, activityCtx: Context) {
-        val cred = server!!.copy(
-            library = libraries.filter { it.checked }.associate { it.id to it.name }
-        )
-        AppDependencies.repos.server.put(cred)
-        (activityCtx as? ServerWizardActivity)?.finish()
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        cancelPolling()
-    }
-
-    data class Library(
-        val name: String,
-        val id: String,
-        var checked: Boolean = false,
-        var type: String? = null,
-    ) {
-        companion object {
-            fun BaseItemDto.toLibrary(): Library {
-                return Library(name ?: "Unknown", id.asString(), type = collectionType?.name)
+                _state.value = State.VALID_SERVER
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN) { "Server connection failed: ${e.javaClass.simpleName}: ${e.message}" }
+                _statusMessage.value = "Connection failed: ${e.toUserMessage()}"
+                _state.value = State.INVALID_SERVER
             }
         }
     }
@@ -198,10 +153,6 @@ class ServerWizardViewModel(application: Application) : AndroidViewModel(applica
         WAITING_QUICK_CONNECT,
         QUICK_CONNECT_DONE,
         VALID_SERVER,
-        LOADING_LIBRARY,
-        EMPTY_LIBRARY,
-        LOADED_LIBRARY,
-        INVALID_LIBRARY,
     }
 
     companion object {
@@ -228,7 +179,7 @@ class ServerWizardViewModel(application: Application) : AndroidViewModel(applica
                 knownError(c)?.let { return it }
                 c = c.cause
             }
-            return "${javaClass.simpleName}: ${message ?: "Unknown error"}"
+            return message?.takeIf { it.isNotBlank() } ?: "Unknown error"
         }
     }
 }

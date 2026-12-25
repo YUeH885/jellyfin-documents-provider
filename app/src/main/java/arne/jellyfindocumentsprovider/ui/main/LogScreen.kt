@@ -1,5 +1,6 @@
 package arne.jellyfindocumentsprovider.ui.main
 
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -29,48 +31,47 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import arne.jellyfindocumentsprovider.common.InMemoryLogBuffer
 import arne.jellyfindocumentsprovider.common.LogEntry
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import logcat.LogPriority
 
 @Composable
 fun LogScreen(filterLevel: LogPriority = LogPriority.INFO) {
-    var entries by remember { mutableStateOf(InMemoryLogBuffer.snapshot()) }
+    val entries by InMemoryLogBuffer.entries.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var isFollowing by remember { mutableStateOf(true) }
 
-    LaunchedEffect(Unit) {
-        InMemoryLogBuffer.newEntryFlow.collect {
-            entries = InMemoryLogBuffer.snapshot()
-        }
+    val filtered = remember(entries, filterLevel) {
+        entries.filter { it.level.priorityInt >= filterLevel.priorityInt }
     }
 
-    LaunchedEffect(Unit) {
-        InMemoryLogBuffer.clearEvents.collect {
-            entries = emptyList()
-            isFollowing = true
-        }
+    LaunchedEffect(entries.isEmpty()) {
+        if (entries.isEmpty()) isFollowing = true
     }
 
-    val filtered = entries.filter { it.level.priorityInt >= filterLevel.priorityInt }
-
-    LaunchedEffect(filtered.size) {
+    LaunchedEffect(filtered.lastOrNull()?.id) {
         if (filtered.isNotEmpty() && isFollowing) {
-            listState.animateScrollToItem(filtered.size - 1)
+            listState.scrollToItem(filtered.size - 1)
         }
     }
 
     LaunchedEffect(listState) {
-        listState.interactionSource.interactions.collect { interaction ->
-            if (interaction is androidx.compose.foundation.interaction.DragInteraction.Stop) {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val totalItems = listState.layoutInfo.totalItemsCount
-                isFollowing = lastVisible >= totalItems - 2
+        launch {
+            listState.interactionSource.interactions.collect { interaction ->
+                if (interaction is DragInteraction.Start) isFollowing = false
             }
         }
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (!scrolling && !listState.canScrollForward) {
+                    isFollowing = true
+                }
+            }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
